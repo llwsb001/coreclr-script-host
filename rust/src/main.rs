@@ -11,9 +11,11 @@ use anyhow::{anyhow, bail, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::Write;
+use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::Instant;
 
 // ---------------------------------------------------------------- FFI
@@ -123,7 +125,8 @@ impl Host {
         Ok(Host {
             _lib: lib,
             _handle: handle,
-            load: unsafe { std::mem::transmute(load_ptr) },
+            // SAFETY: hostfxr 返回的委托类型与请求的 HDT 对应。
+            load: unsafe { std::mem::transmute::<*mut c_void, LoadAsmGetFnPtr>(load_ptr) },
             assembly: assembly.to_path_buf(),
             type_prefix: "ScriptCore.Bootstrap".to_string(),
         })
@@ -153,6 +156,28 @@ impl Host {
     fn bootstrap(&self, method: &str) -> Result<*mut c_void> {
         self.function(&self.type_prefix, method)
     }
+
+    fn check_abi_layout(&self) -> Result<()> {
+        let layout = [
+            size_of::<HostApi>(),
+            offset_of!(HostApi, log),
+            offset_of!(HostApi, elapsed),
+            offset_of!(HostApi, register_script),
+            offset_of!(HostApi, report_error),
+            offset_of!(HostApi, touch),
+        ];
+        // SAFETY: 指针来自同名 C ABI 的托管入口，layout 在调用期间有效。
+        let rc = unsafe {
+            let check: unsafe extern "C" fn(*const usize, c_int) -> c_int =
+                std::mem::transmute(self.bootstrap("CheckHostApiLayout")?);
+            check(layout.as_ptr(), layout.len() as c_int)
+        };
+        if rc != 0 {
+            bail!("Rust 与 C# 的 HostApi 布局不一致");
+        }
+        println!("Rust / C# HostApi 大小和字段偏移一致：{layout:?}");
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- 路径
@@ -160,8 +185,7 @@ impl Host {
 fn newest_hostfxr(dotnet_root: &Path) -> Result<PathBuf> {
     let dir = dotnet_root.join("host").join("fxr");
     let mut versions: Vec<(Vec<u64>, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(&dir)
-        .map_err(|e| anyhow!("读取 {} 失败: {e}", dir.display()))?
+    for entry in std::fs::read_dir(&dir).map_err(|e| anyhow!("读取 {} 失败: {e}", dir.display()))?
     {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -204,7 +228,11 @@ fn find_dotnet_root() -> Result<PathBuf> {
     // 从 PATH 里的 dotnet 反推安装根目录
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            let exe = dir.join(if cfg!(windows) { "dotnet.exe" } else { "dotnet" });
+            let exe = dir.join(if cfg!(windows) {
+                "dotnet.exe"
+            } else {
+                "dotnet"
+            });
             if exe.exists() {
                 let real = std::fs::canonicalize(&exe).unwrap_or(exe);
                 if let Some(parent) = real.parent() {
@@ -216,7 +244,9 @@ fn find_dotnet_root() -> Result<PathBuf> {
     candidates
         .into_iter()
         .find(|p| p.join("host").join("fxr").is_dir())
-        .ok_or_else(|| anyhow!("找不到 .NET 安装（试过 DOTNET_ROOT / ~/.dotnet / /usr/share/dotnet）"))
+        .ok_or_else(|| {
+            anyhow!("找不到 .NET 安装（试过 DOTNET_ROOT / ~/.dotnet / /usr/share/dotnet）")
+        })
 }
 
 fn find_assembly() -> Result<PathBuf> {
@@ -239,6 +269,40 @@ fn find_assembly() -> Result<PathBuf> {
 
 // ---------------------------------------------------------------- 测量
 
+const SAMPLE_COUNT: usize = 20;
+type ParallelTick = unsafe extern "C" fn(*mut f32, f32);
+
+#[derive(Clone, Copy)]
+struct Percentiles {
+    count: usize,
+    min: f64,
+    p50: f64,
+    p95: f64,
+}
+
+impl Percentiles {
+    fn measure(samples: &mut [f64]) -> Self {
+        samples.sort_unstable_by(f64::total_cmp);
+        let count = samples.len();
+        Self {
+            count,
+            min: samples[0],
+            p50: (samples[(count - 1) / 2] + samples[count / 2]) / 2.0,
+            p95: samples[(count * 95).div_ceil(100) - 1],
+        }
+    }
+}
+
+impl std::fmt::Display for Percentiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            r#"{{"count": {}, "min": {:.3}, "p50": {:.3}, "p95": {:.3}}}"#,
+            self.count, self.min, self.p50, self.p95
+        )
+    }
+}
+
 fn call_fn(fp: usize, id: i32, dt: f32) {
     let f: ScriptFn = unsafe { std::mem::transmute(fp) };
     unsafe { f(id, dt) };
@@ -249,30 +313,116 @@ fn alloc_now(snapshot: usize) -> i64 {
     unsafe { f() }
 }
 
-/// 返回 (每次调用纳秒, 每次调用字节)。预热一次以排除首调用 JIT。
-fn bench(label: &str, iters: u64, snap: usize, mut body: impl FnMut(u64)) -> (f64, f64) {
-    body(0);
-    let a0 = alloc_now(snap);
-    let t = Instant::now();
-    for i in 0..iters {
-        body(i);
+/// 返回每次调用的耗时和分配量。先预热一次以排除首调用 JIT。
+fn bench(
+    label: &str,
+    iters: u64,
+    snap: usize,
+    mut body: impl FnMut(),
+) -> (Percentiles, Percentiles) {
+    body();
+    let mut ns = [0.0; SAMPLE_COUNT];
+    let mut bytes = [0.0; SAMPLE_COUNT];
+    for (ns, bytes) in ns.iter_mut().zip(&mut bytes) {
+        let a0 = alloc_now(snap);
+        let t = Instant::now();
+        for _ in 0..iters {
+            body();
+        }
+        *ns = t.elapsed().as_nanos() as f64 / iters as f64;
+        *bytes = (alloc_now(snap) - a0) as f64 / iters as f64;
     }
-    let ns = t.elapsed().as_nanos() as f64 / iters as f64;
-    let bytes = alloc_now(snap) - a0;
+    let ns = Percentiles::measure(&mut ns);
+    let bytes = Percentiles::measure(&mut bytes);
     println!(
-        "  {:<28} {:>8.1} ns/call   {:>7.1} B/call",
-        label,
-        ns,
-        bytes as f64 / iters as f64
+        "  {label:<28} {:>8.1} ns/call   {:>7.1} B/call（p50）",
+        ns.p50, bytes.p50
     );
-    (ns, bytes as f64 / iters as f64)
+    (ns, bytes)
+}
+
+fn bench_parallel(tick: ParallelTick) -> Result<(Percentiles, Percentiles)> {
+    const WORKERS: usize = 4;
+    const CALLS: usize = 250_000;
+    const DT: f32 = 1.0 / 64.0;
+    const WAITING: usize = 0;
+    const RUNNING: usize = 1;
+    const CANCELLED: usize = 2;
+
+    let mut ns = [0.0; SAMPLE_COUNT];
+    let mut mops = [0.0; SAMPLE_COUNT];
+    for (ns, mops) in ns.iter_mut().zip(&mut mops) {
+        let ready = AtomicUsize::new(0);
+        let phase = AtomicUsize::new(WAITING);
+        let elapsed = thread::scope(|scope| {
+            let mut threads = Vec::with_capacity(WORKERS);
+            for _ in 0..WORKERS {
+                let worker = thread::Builder::new().spawn_scoped(scope, || {
+                    // 每个线程在自己的栈上累加，并在放行前完成 CLR 线程附着和入口预热。
+                    let mut accumulator = 0.0;
+                    // SAFETY: tick 是存活的 CLR 入口，accumulator 在调用期间可写。
+                    unsafe { tick(&mut accumulator, DT) };
+                    accumulator = 0.0;
+                    ready.fetch_add(1, Ordering::Release);
+                    let mut state = phase.load(Ordering::Acquire);
+                    while state == WAITING {
+                        std::hint::spin_loop();
+                        state = phase.load(Ordering::Acquire);
+                    }
+                    if state == CANCELLED {
+                        return None;
+                    }
+                    for _ in 0..CALLS {
+                        // SAFETY: 每次调用只写当前线程仍存活的局部变量。
+                        unsafe { tick(&mut accumulator, DT) };
+                    }
+                    Some((Instant::now(), accumulator))
+                });
+                match worker {
+                    Ok(worker) => threads.push(worker),
+                    Err(error) => {
+                        phase.store(CANCELLED, Ordering::Release);
+                        return Err(error.into());
+                    }
+                }
+            }
+            while ready.load(Ordering::Acquire) < WORKERS {
+                thread::yield_now();
+            }
+            let start = Instant::now();
+            phase.store(RUNNING, Ordering::Release);
+            let mut end = start;
+            for worker in threads {
+                let (finished, accumulator) = worker
+                    .join()
+                    .expect("parallel benchmark worker panicked")
+                    .expect("all benchmark workers started");
+                if accumulator != CALLS as f32 * DT {
+                    bail!("多线程累加校验失败: {accumulator}");
+                }
+                end = end.max(finished);
+            }
+            Ok(end.duration_since(start))
+        })?;
+        let total = (WORKERS * CALLS) as f64;
+        let nanos = elapsed.as_nanos() as f64;
+        *ns = nanos / total;
+        *mops = total * 1_000.0 / nanos;
+    }
+    let ns = Percentiles::measure(&mut ns);
+    let mops = Percentiles::measure(&mut mops);
+    println!(
+        "  {WORKERS} 线程 × {CALLS} 次 × {SAMPLE_COUNT} 轮：p50 {:.1}、p95 {:.1} ns/call，吞吐 p50 {:.1} M 调用/秒",
+        ns.p50, ns.p95, mops.p50
+    );
+    Ok((ns, mops))
 }
 
 // ---------------------------------------------------------------- 主流程
 
 fn main() -> Result<()> {
     START.get_or_init(Instant::now);
-    let failfast = std::env::args().any(|a| a == "--failfast");
+    let mode = std::env::args().find(|arg| matches!(arg.as_str(), "--check-abi" | "--failfast"));
 
     let dotnet_root = find_dotnet_root()?;
     let assembly = find_assembly()?;
@@ -285,6 +435,9 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let host = Host::start(&dotnet_root, &assembly, &runtimeconfig)?;
     let runtime_init_ms = ms(t);
+    if mode.as_deref() == Some("--check-abi") {
+        return host.check_abi_layout();
+    }
 
     let t = Instant::now();
     let init: unsafe extern "C" fn(*mut HostApi) -> i32 =
@@ -299,12 +452,15 @@ fn main() -> Result<()> {
     let rc = unsafe { init(&mut api) };
     let load_asm_ms = ms(t);
     println!("  runtime init                {:>9.2} ms", runtime_init_ms);
-    println!("  load asm + Init             {:>9.2} ms (rc={rc})", load_asm_ms);
+    println!(
+        "  load asm + Init             {:>9.2} ms (rc={rc})",
+        load_asm_ms
+    );
     if rc != 0 {
         bail!("托管侧 Init 返回 {rc}，脚本没装上");
     }
 
-    if failfast {
+    if mode.as_deref() == Some("--failfast") {
         println!("\n=== 危险实验：未捕获异常穿过托管/原生边界 ===");
         std::io::stdout().flush().ok();
         call_fn(host.bootstrap("RawThrow")? as usize, 0, 0.016);
@@ -343,28 +499,34 @@ fn main() -> Result<()> {
 
     println!("\n=== 3. 宿主 → C#（含跨边界）===");
     const N: u64 = 2_000_000;
-    bench("空循环（基线）", N, snap, |_| {
+    bench("空循环（基线）", N, snap, || {
         std::hint::black_box(1.0f64);
     });
-    let (static_ns, _) = bench("[1] 静态 UnmanagedCallersOnly", N, snap, |_| {
+    let (static_samples, _) = bench("[1] 静态 UnmanagedCallersOnly", N, snap, || {
         call_fn(p_static, 1, 0.016)
     });
-    let (trampoline_ns, _) = bench("[2] 跳板 + 字典查实例", N, snap, |_| {
+    let (trampoline_samples, _) = bench("[2] 跳板 + 字典查实例", N, snap, || {
         call_fn(p_tramp, 2, 0.016)
     });
-    let (reflection_ns, reflection_bytes) = bench("[3] MethodInfo.Invoke", N / 20, snap, |_| {
-        call_fn(p_reflect, 3, 0.016)
-    });
+    let (reflection_samples, reflection_alloc) =
+        bench("[3] MethodInfo.Invoke", N / 20, snap, || {
+            call_fn(p_reflect, 3, 0.016)
+        });
 
     println!("\n=== 4. C# → 宿主（函数指针表）===");
     let hostcall: unsafe extern "C" fn(c_int) -> i64 =
         unsafe { std::mem::transmute(host.bootstrap("HostCallBench")?) };
-    let t = Instant::now();
-    let checksum = unsafe { hostcall(N as c_int) };
-    let hostcall_ns = t.elapsed().as_nanos() as f64 / N as f64;
+    unsafe { hostcall(1) };
+    let mut checksum = 0;
+    let mut hostcall_rounds: [f64; SAMPLE_COUNT] = std::array::from_fn(|_| {
+        let t = Instant::now();
+        checksum = unsafe { hostcall(N as c_int) };
+        t.elapsed().as_nanos() as f64 / N as f64
+    });
+    let hostcall_samples = Percentiles::measure(&mut hostcall_rounds);
     println!(
-        "  {N} 次托管→原生              {:>9.1} ns/call (checksum {checksum})",
-        hostcall_ns
+        "  {N} 次托管→原生              {:>9.1} ns/call（p50，checksum {checksum}）",
+        hostcall_samples.p50
     );
 
     println!("\n=== 5. 异常边界 ===");
@@ -378,28 +540,10 @@ fn main() -> Result<()> {
     );
 
     println!("\n=== 6. 多线程并发 ===");
-    let (workers, per) = (4u64, 250_000u64);
-    let t = Instant::now();
-    let handles: Vec<_> = (0..workers)
-        .map(|_| {
-            std::thread::spawn(move || {
-                for _ in 0..per {
-                    call_fn(p_static, 1, 0.016);
-                }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
-    }
-    let total = (workers * per) as f64;
-    let secs = t.elapsed().as_secs_f64();
-    let multithread_ns = secs * 1e9 / total;
-    let multithread_mops = total / secs / 1e6;
-    println!(
-        "  {workers} 线程 × {per} 次：{:.1} ms，{multithread_ns:.1} ns/次，{multithread_mops:.1} M 调用/秒",
-        secs * 1000.0
-    );
+    // SAFETY: ParallelTick 以 C ABI 接收 float* 和 float，host 保活至所有线程退出。
+    let parallel_tick: ParallelTick =
+        unsafe { std::mem::transmute(host.bootstrap("ParallelTick")?) };
+    let (multithread_samples, throughput_samples) = bench_parallel(parallel_tick)?;
 
     println!("\n=== 7. 可卸载 ALC 热重载 ===");
     let load_alc: unsafe extern "C" fn(*const u8, c_int, *const u8, c_int) -> c_int =
@@ -463,7 +607,10 @@ fn main() -> Result<()> {
         bail!("ALC 卸载后弱引用仍存活：托管类型没被卸载干净");
     }
     if max_drift > 4 * 1024 * 1024 {
-        bail!("5 轮热重载后托管堆增长 {} KiB，超过 4 MiB 阈值", max_drift / 1024);
+        bail!(
+            "5 轮热重载后托管堆增长 {} KiB，超过 4 MiB 阈值",
+            max_drift / 1024
+        );
     }
 
     println!("\n=== 8. 未捕获异常（子进程验证）===");
@@ -473,13 +620,23 @@ fn main() -> Result<()> {
     println!(
         "  退出码 {:?}（None = 被信号终止）| 末行：{}",
         out.status.code(),
-        String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("")
     );
     // PLAN 验收标准 4：未捕获异常必须让进程终止，不能静默吞掉。
     // 只看打印不断言的话，RawThrow 被吞掉 CI 也是绿的。
     if out.status.code() == Some(0) {
         bail!("未捕获异常被吞掉：子进程正常退出（0），进程没有终止");
     }
+
+    let static_ns = static_samples.p50;
+    let trampoline_ns = trampoline_samples.p50;
+    let reflection_ns = reflection_samples.p50;
+    let reflection_bytes = reflection_alloc.p50;
+    let alc_load_samples = Percentiles::measure(&mut alc_load_ms.clone());
+    let alc_unload_samples = Percentiles::measure(&mut alc_unload_ms.clone());
 
     println!("\n=== 汇总 ===");
     println!("  静态函数指针 {:>8.1} ns/call", static_ns);
@@ -505,7 +662,18 @@ fn main() -> Result<()> {
             "  \"multithread_ns\": {:.1},\n",
             "  \"multithread_mops\": {:.1},\n",
             "  \"alc_load_ms\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}],\n",
-            "  \"alc_unload_ms\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]\n",
+            "  \"alc_unload_ms\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}],\n",
+            "  \"samples\": {{\n",
+            "    \"static_ns\": {},\n",
+            "    \"trampoline_ns\": {},\n",
+            "    \"reflection_ns\": {},\n",
+            "    \"reflection_bytes\": {},\n",
+            "    \"hostcall_ns\": {},\n",
+            "    \"multithread_ns\": {},\n",
+            "    \"multithread_mops\": {},\n",
+            "    \"alc_load_ms\": {},\n",
+            "    \"alc_unload_ms\": {}\n",
+            "  }}\n",
             "}}\n"
         ),
         runtime_init_ms,
@@ -515,11 +683,28 @@ fn main() -> Result<()> {
         trampoline_ns,
         reflection_ns,
         reflection_bytes,
-        hostcall_ns,
-        multithread_ns,
-        multithread_mops,
-        alc_load_ms[0], alc_load_ms[1], alc_load_ms[2], alc_load_ms[3], alc_load_ms[4],
-        alc_unload_ms[0], alc_unload_ms[1], alc_unload_ms[2], alc_unload_ms[3], alc_unload_ms[4]
+        hostcall_samples.p50,
+        multithread_samples.p50,
+        throughput_samples.p50,
+        alc_load_ms[0],
+        alc_load_ms[1],
+        alc_load_ms[2],
+        alc_load_ms[3],
+        alc_load_ms[4],
+        alc_unload_ms[0],
+        alc_unload_ms[1],
+        alc_unload_ms[2],
+        alc_unload_ms[3],
+        alc_unload_ms[4],
+        static_samples,
+        trampoline_samples,
+        reflection_samples,
+        reflection_alloc,
+        hostcall_samples,
+        multithread_samples,
+        throughput_samples,
+        alc_load_samples,
+        alc_unload_samples
     );
     // 与 zig/ 对齐：默认写 rust/bench.json，可用 SCRIPTHOST_BENCH_OUT 覆盖
     let out = std::env::var("SCRIPTHOST_BENCH_OUT")

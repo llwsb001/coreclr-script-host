@@ -45,9 +45,11 @@
 | `reflection_ns` | ns/call | `MethodInfo.Invoke` 对照组 |
 | `reflection_bytes` | B/call | 反射路线每次分配 |
 | `hostcall_ns` | ns/call | C# → 宿主函数指针 |
-| `multithread_ns` / `multithread_mops` | ns, M/s | 4 线程并发调用 |
+| `multithread_ns` / `multithread_mops` | ns/call, M/s | 4 线程并发调用的总耗时摊销与吞吐 |
 | `alc_load_ms[]` | ms | 可卸载 ALC 连续 5 轮装载 |
 | `alc_unload_ms[]` | ms | 同上，卸载 |
+
+启动相关的 3 项指标在每个进程中测一次。稳态指标测 20 轮，ALC 指标测 5 轮。重复指标在 `samples` 下记录同名对象，包含 `count`、`min`、`p50` 和 `p95`。p50 取中位数，p95 取排序后第 `ceil(0.95 × count)` 个样本。顶层稳态指标保留 p50，ALC 数组保留原始顺序。
 
 ## 里程碑
 
@@ -58,8 +60,6 @@
 
 ## 后续项
 
-- 多线程基准方法学：加启动屏障、分离线程创建与调用、每线程独立累加，消除共享静态字段争用
-- 双侧 bench.json 增加 `samples` 与中位数，替代单次采样
 - 跨语言对照：同一 HostApi 再实现一版 C++，验证「ABI 一致则成本一致」
 
 ## 验收标准

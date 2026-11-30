@@ -39,17 +39,19 @@ cd zig && zig build -Doptimize=ReleaseFast && cd ..
 ./zig/zig-out/bin/script-host
 
 # 4. 对比
-python3 tools/compare.py
+uv run tools/compare.py
+uv run tools/ab.py
 ```
 
 需要 .NET 10 SDK。宿主会自动在 `$DOTNET_ROOT`、`~/.dotnet`、`/usr/share/dotnet` 中寻找 hostfxr。
 
 ## 测量口径
 
-- 两个宿主各自写 `bench.json`（Rust 写 `rust/`，Zig 写 `zig/`，可用 `SCRIPTHOST_BENCH_OUT` 覆盖），字段与单位见 `PLAN.md` 指标矩阵。
+- 两个宿主各自写 `bench.json`（Rust 写 `rust/`，Zig 写 `zig/`，可用 `SCRIPTHOST_BENCH_OUT` 覆盖）。稳态指标在一次进程内采 20 轮，`samples` 记录轮数、min、p50 和 p95。热重载记录原有 5 轮，启动、装载程序集和首次调用各记录一次。字段与单位见 `PLAN.md`。
 - **干净机器上第一个进程要付整份 CoreCLR 的页缓存冷启动**：实测同一台 runner 上第一个进程 `runtime_init_ms` 679 ms，第二个 21 ms。CI 因此让每个宿主先空跑一遍再取第二遍数字，本地对比也要先跑一遍热机。
-- 数字只在同机同日横向比才有意义，跨机、跨运行比会混进运行时版本与机器噪声。**对比请用 `tools/ab.py` 交错采样**，顺序跑会混入漂移。
-- 4 线程吞吐受同一 cache line 争用限制（`_sink` 是共享静态字段），不代表跨边界调用的吞吐上限。
+- `tools/compare.py` 比较 p50，`tools/ab.py` 展示 min、p50 和 p95。两个脚本直接读取同一批 JSON。宿主间的细小差异仍需在同一台机器上交错启动进程复测，以控制随时间变化的负载。
+- 4 线程基准每轮让线程先完成 CoreCLR 附着与入口预热，然后统一放行。用最后一个线程完成的时间计算总吞吐，每个线程只更新自己的栈上累加器。并发 ns/call 等于整轮耗时除以总调用次数。
+- CI 按两侧各自的最小样本检查性能，静态指针超过 12 ns/call 或反射相对静态指针低于 10 倍时失败。最小值降低共享 runner 上调度尖峰的影响，门槛定义在 [tools/thresholds.json](tools/thresholds.json)。
 
 ## 对比结论（M3）
 
@@ -75,14 +77,9 @@ python3 tools/compare.py
 3. **热重载是 ms 级开销，稳态更低。** 首轮装载 5–8 ms（含首次 JIT 与程序集读取），之后 0.15–0.3 ms；卸载 1 ms 量级（首轮 2.4 ms）。5 轮后弱引用全部 dead、托管堆无增长——这两个断言写在宿主里，不满足就非零退出。按 F5 重载脚本在工程上完全可行，两侧差异被噪声淹没。
 4. **顺序采样会骗人，必须交错。** CI 上先跑 Rust（07:24:58）再跑 Zig（07:26:37），得到静态指针 9.0 vs 12.7、反向调用 6.2 vs 12.8（2.06x）；本机同样顺序跑也会复现这个假象。同一台机器交错采样后，两侧立刻落回同一区间。任何「某边快 N%」的说法，先确认它不是漂移。
 
-### 怎么复现
+### 历史数据的采样命令
 
-```bash
-python3 tools/ab.py 5        # 交错采样，中位数 + 区间
-python3 tools/compare.py     # 单次快照对比（只适合看字段是否齐全）
-```
-
-4 线程指标仍受线程创建与共享静态字段争用影响，只作参考；可信测法见 issue #7。
+上表使用 `d4fcdcf` 中的 `tools/ab.py 5` 交错启动宿主。该版本的 4 线程指标包含线程创建与共享字段争用。
 
 共享 runner 上噪声更大：某次 CI 只跑 3 轮时出现过静态指针中位数 15.4 vs 7.8，但区间是 7.7–18.6 vs 7.4–14.7——中位数被少数几轮卡顿拉偏，最小值反而都落在 7.5 附近。所以**噪声大时先看两侧最小值是否贴在一起，再看中位数**；单看中位数容易把调度抖动当成差异。
 
@@ -105,4 +102,4 @@ struct HostApi {
 
 C# 侧用 `[UnmanagedCallersOnly] static int Init(HostApi* api)` 接收，脚本用 `delegate* unmanaged` 调用回去；脚本向宿主注册 `[UnmanagedCallersOnly] static void Tick(int id, float dt)` 的函数指针。
 
-`HostApi` 一旦变更，两侧必须同步，CI 会跑通实际调用作为契约测试。
+`HostApi` 一旦变更，两侧必须同步。CI 在运行基准前，用两个宿主的 `--check-abi` 命令分别与 C# 核对结构体大小和每个字段的偏移。

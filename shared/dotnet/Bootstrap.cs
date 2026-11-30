@@ -120,6 +120,43 @@ namespace ScriptCore
         // ---- 测量支持 ----
 
         [UnmanagedCallersOnly]
+        public static int CheckHostApiLayout(nuint* nativeLayout, int length)
+        {
+            ReadOnlySpan<string> fields =
+            [
+                nameof(HostApi.Log),
+                nameof(HostApi.Elapsed),
+                nameof(HostApi.RegisterScript),
+                nameof(HostApi.ReportError),
+                nameof(HostApi.Touch),
+            ];
+            int fieldCount = typeof(HostApi).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Length;
+            if (fieldCount != fields.Length || length != fields.Length + 1)
+            {
+                Console.Error.WriteLine($"HostApi 字段数不符：宿主 {length - 1}，C# {fieldCount}，断言覆盖 {fields.Length}");
+                return 1;
+            }
+
+            bool matches = CheckLayoutValue("sizeof(HostApi)", nativeLayout[0], (nuint)Marshal.SizeOf<HostApi>());
+            for (int i = 0; i < fields.Length; i++)
+            {
+                string field = fields[i];
+                matches &= CheckLayoutValue(field, nativeLayout[i + 1], (nuint)Marshal.OffsetOf<HostApi>(field));
+            }
+            return matches ? 0 : 1;
+        }
+
+        static bool CheckLayoutValue(string name, nuint nativeValue, nuint managedValue)
+        {
+            if (nativeValue == managedValue) return true;
+            Console.Error.WriteLine($"{name}：宿主 {nativeValue}，C# {managedValue}");
+            return false;
+        }
+
+        [UnmanagedCallersOnly]
+        public static void ParallelTick(float* accumulator, float dt) => *accumulator += dt;
+
+        [UnmanagedCallersOnly]
         public static long AllocSnapshot() => GC.GetAllocatedBytesForCurrentThread();
 
         // 托管 -> 原生方向的基准：循环调用宿主函数指针

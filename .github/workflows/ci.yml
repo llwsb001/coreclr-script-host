@@ -9,7 +9,31 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ZIG_VERSION: '0.17.0'
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust format and Clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          cargo +stable fmt --manifest-path rust/Cargo.toml --check
+          cargo +stable clippy --manifest-path rust/Cargo.toml --locked -- -D warnings
+
+      - name: Zig format
+        run: |
+          archive="zig-x86_64-linux-${ZIG_VERSION}"
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/${archive}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$archive/zig" fmt --check zig
+
   hosts:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -26,40 +50,46 @@ jobs:
       - name: Build C# script assembly
         run: dotnet build -c Release shared/dotnet
 
-      - name: Rust host
-        if: hashFiles('rust/Cargo.toml') != ''
+      - name: Build Rust host
         run: |
           rustup toolchain install stable --profile minimal
-          cargo build --release --manifest-path rust/Cargo.toml
-          # 先空跑一遍：干净 runner 上第一个进程要付整份 CoreCLR 的页缓存冷启动
-          # 与分层编译预热，实测能比第二个进程慢 30 倍。只保留第二遍的数字。
-          ./rust/target/release/script-host > /dev/null
-          ./rust/target/release/script-host | tee rust/bench.log
-          test -f rust/bench.json
-          grep -q "\.NET 10\." rust/bench.log || { echo "跑的不是 .NET 10，先查 runner 上 hostfxr 选了哪个版本"; exit 1; }
+          cargo +stable build --release --locked --manifest-path rust/Cargo.toml
 
-      - name: Zig host
-        if: hashFiles('zig/build.zig') != ''
+      - name: Build Zig host
         working-directory: zig
         run: |
-          curl -sSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o /tmp/zig.tar.xz
-          tar -xJf /tmp/zig.tar.xz -C /tmp
-          export PATH=/tmp/zig-x86_64-linux-0.17.0:$PATH
+          archive="zig-x86_64-linux-${ZIG_VERSION}"
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/${archive}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$archive:$PATH"
           zig version
           zig build -Doptimize=ReleaseFast
-          ./zig-out/bin/script-host > /dev/null
-          ./zig-out/bin/script-host | tee bench.log
-          test -f bench.json
-          grep -q "\.NET 10\." bench.log || { echo "跑的不是 .NET 10，先查 runner 上 hostfxr 选了哪个版本"; exit 1; }
+
+      - name: Check HostApi ABI layout
+        run: |
+          ./rust/target/release/script-host --check-abi
+          ./zig/zig-out/bin/script-host --check-abi
+
+      - name: Run host benchmarks
+        run: |
+          # 先空跑一遍，避免将 CoreCLR 的冷页缓存混入启动耗时。
+          for host in rust zig; do
+            case "$host" in
+              rust) bin=./rust/target/release/script-host ;;
+              zig) bin=./zig/zig-out/bin/script-host ;;
+            esac
+            "$bin" > /dev/null
+            "$bin" | tee "$host/bench.log"
+            test -f "$host/bench.json"
+            grep -q "\.NET 10\." "$host/bench.log" || { echo "$host 宿主跑的不是 .NET 10"; exit 1; }
+          done
 
       - name: Compare hosts
-        if: hashFiles('rust/bench.json') != '' && hashFiles('zig/bench.json') != ''
-        run: python3 tools/compare.py | tee compare.log
+        run: |
+          python3 tools/compare.py | tee compare.log
+          python3 tools/ab.py | tee ab.log
 
-      # 单次快照会被机器漂移污染，交错采样才是可比的数字
-      - name: Interleaved comparison
-        if: hashFiles('rust/bench.json') != '' && hashFiles('zig/bench.json') != ''
-        run: python3 tools/ab.py 5 | tee ab.log
+      - name: Performance regression gate
+        run: python3 tools/check_perf.py
 
       - uses: actions/upload-artifact@v4
         if: always()
