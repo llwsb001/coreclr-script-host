@@ -7,3 +7,11 @@ description = "Rust host embedding CoreCLR to run C# scripts"
 [dependencies]
 libloading = "0.8"
 anyhow = "1"
+
+[[example]]
+name = "minimal"
+path = "../examples/minimal/main.rs"
+
+[[example]]
+name = "reload-probe"
+path = "../examples/minimal/reload_probe.rs"

@@ -6,6 +6,8 @@
 
 [踩坑清单](docs/pitfalls.md) · [运行时语义实验](docs/runtime-semantics.md) · [平台差异](docs/platforms.md) · [运行时矩阵](docs/runtime-matrix.md)
 
+[最小 JIT 接入示例](examples/minimal/README.md) · [NativeAOT 原生库示例](examples/native-aot/README.md)
+
 ## 为什么值得做
 
 「Unity 为什么能跑 C#」在工程上只有三个真问题：
