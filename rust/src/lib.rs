@@ -36,6 +36,7 @@ fn host_string(input: &OsStr) -> Result<std::ffi::CString> {
 type InitForRuntimeConfig =
     unsafe extern "C" fn(*const HostChar, *const c_void, *mut *mut c_void) -> c_int;
 type GetRuntimeDelegate = unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void) -> c_int;
+type CloseHostContext = unsafe extern "C" fn(*mut c_void) -> c_int;
 type LoadAsmGetFnPtr = unsafe extern "system" fn(
     *const HostChar,
     *const HostChar,
@@ -47,6 +48,7 @@ type LoadAsmGetFnPtr = unsafe extern "system" fn(
 pub type ScriptFn = unsafe extern "C" fn(c_int, f32);
 
 const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: c_int = 5;
+const SUCCESS_HOST_ALREADY_INITIALIZED: c_int = 1;
 /// `UNMANAGEDCALLERSONLY_METHOD`：告诉 hostfxr 目标是 UnmanagedCallersOnly 方法
 const UNMANAGEDCALLERSONLY: *const HostChar = -1isize as *const HostChar;
 
@@ -66,7 +68,6 @@ pub struct HostApi {
 pub struct Host {
     /// 必须保活：卸载动态库会让函数指针全部失效
     _lib: Library,
-    _handle: *mut c_void,
     load: LoadAsmGetFnPtr,
     assembly: PathBuf,
 }
@@ -86,12 +87,18 @@ impl Host {
         };
         let get_delegate: GetRuntimeDelegate =
             unsafe { *lib.get::<GetRuntimeDelegate>(b"hostfxr_get_runtime_delegate\0")? };
+        let close: CloseHostContext = unsafe { *lib.get::<CloseHostContext>(b"hostfxr_close\0")? };
 
         let cfg = host_string(runtimeconfig.as_os_str())?;
         let mut handle: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { init(cfg.as_ptr(), std::ptr::null(), &mut handle) };
-        if rc != 0 || handle.is_null() {
+        if rc < 0 || handle.is_null() {
             bail!("hostfxr_initialize_for_runtime_config 失败: 0x{rc:x}");
+        }
+        if !matches!(rc, 0 | SUCCESS_HOST_ALREADY_INITIALIZED) {
+            // 已启动的 CoreCLR 无法应用这份配置里的不同属性。
+            unsafe { close(handle) };
+            bail!("已启动的 CoreCLR 与请求的运行时属性不一致: 0x{rc:x}");
         }
 
         let mut load_ptr: *mut c_void = std::ptr::null_mut();
@@ -102,13 +109,16 @@ impl Host {
                 &mut load_ptr,
             )
         };
+        let close_rc = unsafe { close(handle) };
         if rc != 0 || load_ptr.is_null() {
             bail!("hostfxr_get_runtime_delegate 失败: 0x{rc:x}");
+        }
+        if close_rc != 0 {
+            bail!("hostfxr_close 失败: 0x{close_rc:x}");
         }
 
         Ok(Host {
             _lib: lib,
-            _handle: handle,
             // SAFETY: hostfxr 返回的委托类型与请求的 HDT 对应。
             load: unsafe { std::mem::transmute::<*mut c_void, LoadAsmGetFnPtr>(load_ptr) },
             assembly: assembly.to_path_buf(),
