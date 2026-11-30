@@ -51,7 +51,7 @@ uv run tools/ab.py
 - **干净机器上第一个进程要付整份 CoreCLR 的页缓存冷启动**：实测同一台 runner 上第一个进程 `runtime_init_ms` 679 ms，第二个 21 ms。CI 因此让每个宿主先空跑一遍再取第二遍数字，本地对比也要先跑一遍热机。
 - `tools/compare.py` 比较 p50，`tools/ab.py` 展示 min、p50 和 p95。两个脚本直接读取同一批 JSON。宿主间的细小差异仍需在同一台机器上交错启动进程复测，以控制随时间变化的负载。
 - 4 线程基准每轮让线程先完成 CoreCLR 附着与入口预热，然后统一放行。用最后一个线程完成的时间计算总吞吐，每个线程只更新自己的栈上累加器。并发 ns/call 等于整轮耗时除以总调用次数。
-- CI 按两侧各自的最小样本检查性能，静态指针超过 12 ns/call 或反射相对静态指针低于 10 倍时失败。最小值降低共享 runner 上调度尖峰的影响，门槛定义在 [tools/thresholds.json](tools/thresholds.json)。
+- CI 按两侧各自的最小样本检查性能。静态指针超过 12 ns/call 时失败，反射相对静态指针低于 10 倍时告警。最小值降低共享 runner 上调度尖峰的影响。用 `uv run tools/check_perf.py` 可严格检查两项阈值。 [tools/thresholds.json](tools/thresholds.json)
 
 ## 对比结论（M3）
 
