@@ -379,6 +379,44 @@ fn parallelSample(tick: ParallelTick) !f64 {
 
 // ---------------------------------------------------------------- 主流程
 
+fn checkLifetimes(host: *Host) !void {
+    const handles = "ScriptCore.GcHandles";
+    const Create = *const fn (i32, i32) callconv(.c) i64;
+    const HandleOperation = *const fn (i64) callconv(.c) i32;
+    const create: Create = @ptrCast(try host.function(handles, "Create"));
+    const state: HandleOperation = @ptrCast(try host.function(handles, "IsAlive"));
+    const release: HandleOperation = @ptrCast(try host.function(handles, "Release"));
+    const run: SimpleI32 = @ptrCast(try host.function("ScriptCore.LifetimeChecks", "Run"));
+    const token = create(1024, 0);
+    const live = state(token);
+    const released = release(token);
+    if (token == 0 or live != 1 or released != 1 or state(token) != -1 or release(token) != 0) {
+        return error.HandleRoundtripFailed;
+    }
+    wprint("[handle] native roundtrip=ok\n", .{});
+    if (run() != 0) return error.LifetimeChecksFailed;
+}
+
+fn tryNativeThrow(host: *Host, env: *std.process.Environ.Map) !void {
+    const path = env.get("SCRIPTHOST_THROW_LIBRARY") orelse return error.ThrowLibraryMissing;
+    const Callback = *const fn () callconv(.c) void;
+    const ManagedProbe = *const fn (Callback) callconv(.c) i32;
+    const NativeProbe = *const fn (ManagedProbe) callconv(.c) i32;
+    var library = try std.DynLib.open(path);
+    defer library.close();
+    const probe = library.lookup(NativeProbe, "probe_native_throw") orelse return error.SymbolMissing;
+    const managed: ManagedProbe = @ptrCast(try host.function("ScriptCore.Bootstrap", "TryNativeThrow"));
+    wprint("[exception] returned={d}\n", .{probe(managed)});
+}
+
+fn checkGuardedThrow(tick: TickFn) !void {
+    const before = g_errors;
+    for (0..3) |_| tick(4, 0.016);
+    const caught = g_errors - before;
+    wprint("  捕获 {d} 条，进程存活\n", .{caught});
+    if (caught != 3) return error.GuardedExceptionReportMismatch;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -391,7 +429,11 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
     const mode = for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--check-abi") or std.mem.eql(u8, arg, "--failfast")) break arg;
+        const modes = [_][]const u8{ "--check-abi", "--check-lifetimes", "--guarded-throw", "--failfast", "--native-throw" };
+        for (modes) |candidate| {
+            if (std.mem.eql(u8, arg, candidate)) break;
+        } else continue;
+        break arg;
     } else "";
 
     wprint("\n=== 1. 启动 CoreCLR ===\n", .{});
@@ -399,6 +441,8 @@ pub fn main(init: std.process.Init) !void {
     const host = &started.host;
     wprint("  runtime init  {d:.2} ms\n", .{started.init_ms});
     if (std.mem.eql(u8, mode, "--check-abi")) return host.checkAbiLayout();
+    if (std.mem.eql(u8, mode, "--check-lifetimes")) return checkLifetimes(host);
+    if (std.mem.eql(u8, mode, "--native-throw")) return tryNativeThrow(host, init.environ_map);
 
     var api = HostApi{
         .log = &apiLog,
@@ -413,6 +457,7 @@ pub fn main(init: std.process.Init) !void {
     const rc_init = init_call(&api);
     const load_ms = msSince(t0);
     wprint("  load asm + Init  {d:.2} ms (rc={d})\n", .{ load_ms, rc_init });
+    if (rc_init != 0) return error.ScriptInitFailed;
 
     if (std.mem.eql(u8, mode, "--failfast")) {
         wprint("\n=== 危险实验：未捕获异常穿越边界 ===\n", .{});
@@ -426,6 +471,7 @@ pub fn main(init: std.process.Init) !void {
     const p_tramp: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "TrampolineTick"));
     const p_reflect: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "ReflectTick"));
     const p_throw: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "GuardedThrowTick"));
+    if (std.mem.eql(u8, mode, "--guarded-throw")) return checkGuardedThrow(p_throw);
     const snap: SimpleI64 = @ptrCast(try host.function("ScriptCore.Bootstrap", "AllocSnapshot"));
     const heap: SimpleI64 = @ptrCast(try host.function("ScriptCore.Bootstrap", "ManagedHeap"));
     const collect: SimpleI32 = @ptrCast(try host.function("ScriptCore.Bootstrap", "CollectAll"));
@@ -475,10 +521,7 @@ pub fn main(init: std.process.Init) !void {
     wprint("  {d} 次托管→原生  {d:.1} ns/call（p50，checksum {d}）\n", .{ N, hostcall_samples.p50, checksum });
 
     wprint("\n=== 5. 异常边界 ===\n", .{});
-    const before = g_errors;
-    var e: usize = 0;
-    while (e < 3) : (e += 1) p_throw(4, 0.016);
-    wprint("  捕获 {d} 条，进程存活\n", .{g_errors - before});
+    try checkGuardedThrow(p_throw);
 
     wprint("\n=== 6. 多线程并发 ===\n", .{});
     const parallel_tick: ParallelTick = @ptrCast(try host.function("ScriptCore.Bootstrap", "ParallelTick"));
@@ -554,7 +597,9 @@ pub fn main(init: std.process.Init) !void {
         else => true, // 被信号带走（CoreCLR failfast 通常是 SIGABRT）
     };
     wprint("  终止方式：{f} | 末行：{s}\n", .{ term, lastLine(err_text) });
-    if (!died) return error.UncaughtExceptionDidNotTerminate;
+    if (!died or std.mem.find(u8, err_text, "uncaught across boundary") == null) {
+        return error.UnexpectedManagedExceptionResult;
+    }
 
     var alc_load_rounds = alc_load;
     var alc_unload_rounds = alc_unload;

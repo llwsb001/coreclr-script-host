@@ -69,8 +69,15 @@ jobs:
           ./rust/target/release/script-host --check-abi
           ./zig/zig-out/bin/script-host --check-abi
 
+      - name: Check CoreCLR lifetimes and exceptions
+        run: |
+          ./rust/target/release/script-host --check-lifetimes | tee rust/lifetimes.log
+          ./zig/zig-out/bin/script-host --check-lifetimes | tee zig/lifetimes.log
+          python3 tools/check_exceptions.py | tee exceptions.log
+
       - name: Run host benchmarks
         run: |
+          ulimit -c 0
           # 先空跑一遍，避免将 CoreCLR 的冷页缓存混入启动耗时。
           for host in rust zig; do
             case "$host" in
@@ -99,8 +106,11 @@ jobs:
           path: |
             rust/bench.log
             rust/bench.json
+            rust/lifetimes.log
             zig/bench.log
             zig/bench.json
+            zig/lifetimes.log
+            exceptions.log
             compare.log
             ab.log
           if-no-files-found: ignore

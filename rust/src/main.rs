@@ -420,9 +420,73 @@ fn bench_parallel(tick: ParallelTick) -> Result<(Percentiles, Percentiles)> {
 
 // ---------------------------------------------------------------- 主流程
 
+fn check_lifetimes(host: &Host) -> Result<()> {
+    const HANDLES: &str = "ScriptCore.GcHandles";
+    // SAFETY: 各函数指针来自同名托管入口，签名和 C ABI 一致。
+    unsafe {
+        let create: unsafe extern "C" fn(i32, i32) -> i64 =
+            std::mem::transmute(host.function(HANDLES, "Create")?);
+        let state: unsafe extern "C" fn(i64) -> i32 =
+            std::mem::transmute(host.function(HANDLES, "IsAlive")?);
+        let release: unsafe extern "C" fn(i64) -> i32 =
+            std::mem::transmute(host.function(HANDLES, "Release")?);
+        let run: unsafe extern "C" fn() -> i32 =
+            std::mem::transmute(host.function("ScriptCore.LifetimeChecks", "Run")?);
+        let token = create(1024, 0);
+        let live = state(token);
+        let released = release(token);
+        if token == 0 || live != 1 || released != 1 || state(token) != -1 || release(token) != 0 {
+            bail!("GCHandle 原生往返检查失败");
+        }
+        println!("[handle] native roundtrip=ok");
+        if run() != 0 {
+            bail!("CoreCLR 生命周期检查失败");
+        }
+    }
+    Ok(())
+}
+
+fn try_native_throw(host: &Host) -> Result<()> {
+    type Callback = unsafe extern "C" fn();
+    type ManagedProbe = unsafe extern "C" fn(Callback) -> i32;
+    type NativeProbe = unsafe extern "C" fn(ManagedProbe) -> i32;
+    let path = std::env::var_os("SCRIPTHOST_THROW_LIBRARY")
+        .ok_or_else(|| anyhow!("缺少 SCRIPTHOST_THROW_LIBRARY"))?;
+    // SAFETY: C++ 探针以 noexcept 边界承接原生异常，动态库在调用期间保持加载。
+    unsafe {
+        let library = Library::new(path)?;
+        let probe = library.get::<NativeProbe>(b"probe_native_throw\0")?;
+        let managed: ManagedProbe = std::mem::transmute(host.bootstrap("TryNativeThrow")?);
+        println!("[exception] returned={}", probe(managed));
+    }
+    Ok(())
+}
+
+fn check_guarded_throw(tick: usize) -> Result<()> {
+    let before = ERROR_COUNT.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        call_fn(tick, 4, 0.016);
+    }
+    let caught = ERROR_COUNT.load(Ordering::Relaxed) - before;
+    println!("  捕获 {caught} 条，进程存活");
+    if caught != 3 {
+        bail!("预期收到 3 次托管异常上报，实际 {caught}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     START.get_or_init(Instant::now);
-    let mode = std::env::args().find(|arg| matches!(arg.as_str(), "--check-abi" | "--failfast"));
+    let mode = std::env::args().find(|arg| {
+        matches!(
+            arg.as_str(),
+            "--check-abi"
+                | "--check-lifetimes"
+                | "--guarded-throw"
+                | "--failfast"
+                | "--native-throw"
+        )
+    });
 
     let dotnet_root = find_dotnet_root()?;
     let assembly = find_assembly()?;
@@ -435,8 +499,11 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let host = Host::start(&dotnet_root, &assembly, &runtimeconfig)?;
     let runtime_init_ms = ms(t);
-    if mode.as_deref() == Some("--check-abi") {
-        return host.check_abi_layout();
+    match mode.as_deref() {
+        Some("--check-abi") => return host.check_abi_layout(),
+        Some("--check-lifetimes") => return check_lifetimes(&host),
+        Some("--native-throw") => return try_native_throw(&host),
+        _ => {}
     }
 
     let t = Instant::now();
@@ -477,6 +544,9 @@ fn main() -> Result<()> {
             .expect("脚本未注册")
     };
     let (p_static, p_tramp, p_reflect, p_throw) = (find(1), find(2), find(3), find(4));
+    if mode.as_deref() == Some("--guarded-throw") {
+        return check_guarded_throw(p_throw);
+    }
 
     let snap = host.bootstrap("AllocSnapshot")? as usize;
     let heap: unsafe extern "C" fn() -> i64 =
@@ -530,14 +600,7 @@ fn main() -> Result<()> {
     );
 
     println!("\n=== 5. 异常边界 ===");
-    let before = ERROR_COUNT.load(Ordering::Relaxed);
-    for _ in 0..3 {
-        call_fn(p_throw, 4, 0.016);
-    }
-    println!(
-        "  捕获 {} 条，进程存活",
-        ERROR_COUNT.load(Ordering::Relaxed) - before
-    );
+    check_guarded_throw(p_throw)?;
 
     println!("\n=== 6. 多线程并发 ===");
     // SAFETY: ParallelTick 以 C ABI 接收 float* 和 float，host 保活至所有线程退出。
@@ -617,18 +680,14 @@ fn main() -> Result<()> {
     let out = std::process::Command::new(std::env::current_exe()?)
         .arg("--failfast")
         .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
     println!(
-        "  退出码 {:?}（None = 被信号终止）| 末行：{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .last()
-            .unwrap_or("")
+        "  终止方式：{} | 末行：{}",
+        out.status,
+        stderr.lines().last().unwrap_or("")
     );
-    // PLAN 验收标准 4：未捕获异常必须让进程终止，不能静默吞掉。
-    // 只看打印不断言的话，RawThrow 被吞掉 CI 也是绿的。
-    if out.status.code() == Some(0) {
-        bail!("未捕获异常被吞掉：子进程正常退出（0），进程没有终止");
+    if out.status.success() || !stderr.contains("uncaught across boundary") {
+        bail!("子进程未显示预期的未捕获托管异常：{stderr}");
     }
 
     let static_ns = static_samples.p50;

@@ -245,6 +245,21 @@ namespace ScriptCore
             throw new InvalidOperationException("uncaught across boundary");
         }
 
+        [UnmanagedCallersOnly]
+        public static int TryNativeThrow(delegate* unmanaged<void> callback)
+        {
+            try
+            {
+                callback();
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"[exception] managed catch: {error.GetType().FullName}");
+                return 1;
+            }
+        }
+
         // ---- 内部 ----
 
         static void Log(string s)
