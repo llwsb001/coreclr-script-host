@@ -43,7 +43,9 @@ extern "C" double host_elapsed() {
 }
 
 extern "C" std::int32_t host_register(std::int32_t id, void* address) {
-    if (id == 1) static_tick = reinterpret_cast<Tick>(address);
+    if (id != 1) return 0;
+    if (!address || static_tick) return -1;
+    static_tick = reinterpret_cast<Tick>(address);
     return 1;
 }
 
