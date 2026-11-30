@@ -1,0 +1,9 @@
+[package]
+name = "script-host"
+version = "0.1.0"
+edition = "2021"
+description = "Rust host embedding CoreCLR to run C# scripts"
+
+[dependencies]
+libloading = "0.8"
+anyhow = "1"
