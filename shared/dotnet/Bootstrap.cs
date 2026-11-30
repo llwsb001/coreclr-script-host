@@ -164,6 +164,9 @@ namespace ScriptCore
         public static void ParallelTick(float* accumulator, float dt) => *accumulator += dt;
 
         [UnmanagedCallersOnly]
+        public static void BoundaryTick(int id, float dt) { }
+
+        [UnmanagedCallersOnly]
         public static long AllocSnapshot() => GC.GetAllocatedBytesForCurrentThread();
 
         // 托管 -> 原生方向的基准：循环调用宿主函数指针

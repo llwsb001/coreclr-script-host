@@ -20,6 +20,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
+mod boundary;
+
 static START: OnceLock<Instant> = OnceLock::new();
 static SCRIPTS: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
 static ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -62,6 +64,7 @@ struct Percentiles {
     min: f64,
     p50: f64,
     p95: f64,
+    max: f64,
 }
 
 impl Percentiles {
@@ -73,6 +76,7 @@ impl Percentiles {
             min: samples[0],
             p50: (samples[(count - 1) / 2] + samples[count / 2]) / 2.0,
             p95: samples[(count * 95).div_ceil(100) - 1],
+            max: samples[count - 1],
         }
     }
 }
@@ -261,7 +265,18 @@ fn check_guarded_throw(tick: usize) -> Result<()> {
 
 fn main() -> Result<()> {
     START.get_or_init(Instant::now);
-    let mode = std::env::args().find(|arg| {
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    let boundary = if first.as_deref() == Some("--boundary") {
+        let experiment = boundary::Experiment::parse(args)?;
+        if experiment.run_native() {
+            return Ok(());
+        }
+        Some(experiment)
+    } else {
+        None
+    };
+    let mode = std::env::args().skip(1).find(|arg| {
         matches!(
             arg.as_str(),
             "--check-abi"
@@ -326,6 +341,9 @@ fn main() -> Result<()> {
             .expect("脚本未注册")
     };
     let (p_static, p_tramp, p_reflect, p_throw) = (find(1), find(2), find(3), find(4));
+    if let Some(experiment) = boundary {
+        return experiment.run_managed(&host, p_static);
+    }
     if mode.as_deref() == Some("--guarded-throw") {
         return check_guarded_throw(p_throw);
     }
@@ -354,9 +372,15 @@ fn main() -> Result<()> {
     bench("空循环（基线）", N, snap, || {
         std::hint::black_box(1.0f64);
     });
-    let (static_samples, _) = bench("[1] 静态 UnmanagedCallersOnly", N, snap, || {
+    let (static_samples, static_alloc) = bench("[1] 静态 UnmanagedCallersOnly", N, snap, || {
         call_fn(p_static, 1, 0.016)
     });
+    if static_alloc.max != 0.0 {
+        bail!(
+            "静态调用发生托管分配，单轮最高 {:.9} B/call",
+            static_alloc.max
+        );
+    }
     let (trampoline_samples, _) = bench("[2] 跳板 + 字典查实例", N, snap, || {
         call_fn(p_tramp, 2, 0.016)
     });
