@@ -8,6 +8,8 @@
 
 [最小 JIT 接入示例](examples/minimal/README.md) · [NativeAOT 原生库示例](examples/native-aot/README.md)
 
+[原生调用基线、C++ 对照和实例分派实验](docs/benchmark-experiments.md)
+
 ## 为什么值得做
 
 「Unity 为什么能跑 C#」在工程上只有三个真问题：
@@ -56,7 +58,7 @@ uv run tools/ab.py
 - **干净机器上第一个进程要付整份 CoreCLR 的页缓存冷启动**：实测同一台 runner 上第一个进程 `runtime_init_ms` 679 ms，第二个 21 ms。CI 因此让每个宿主先空跑一遍再取第二遍数字，本地对比也要先跑一遍热机。
 - `tools/compare.py` 比较 p50，`tools/ab.py` 展示 min、p50 和 p95。两个脚本直接读取同一批 JSON。宿主间的细小差异仍需在同一台机器上交错启动进程复测，以控制随时间变化的负载。
 - 4 线程基准每轮让线程先完成 CoreCLR 附着与入口预热，然后统一放行。用最后一个线程完成的时间计算总吞吐，每个线程只更新自己的栈上累加器。并发 ns/call 等于整轮耗时除以总调用次数。
-- CI 按两侧各自的最小样本检查性能。静态指针超过 12 ns/call 时失败，反射相对静态指针低于 10 倍时告警。最小值降低共享 runner 上调度尖峰的影响。用 `uv run tools/check_perf.py` 可严格检查两项阈值。 [tools/thresholds.json](tools/thresholds.json)
+- Linux CI 按各宿主的最小样本检查性能。静态调用超过 12 ns/call、反射超过 75 ns/call 或反射与静态调用的耗时比低于 4.5×，都会使 CI 失败。Rust 和 Zig 还会逐轮断言静态调用的托管分配为零。 [阈值配置](tools/thresholds.json) · [校准依据](docs/benchmark-experiments.md#性能门禁)
 
 ## 对比结论（M3）
 
@@ -77,7 +79,7 @@ uv run tools/ab.py
 
 ### 四条结论
 
-1. **宿主语言不改变跨边界成本。** 静态函数指针 7.2 vs 7.3 ns，反向调用 7.7 vs 7.6 ns，区间完全重叠。跨边界那 ~7 ns 买的是「一次间接跳转 + 一次 ABI 匹配」，跟宿主是谁写的无关。
+1. **这组样本未检出 Rust 与 Zig 的跨边界成本差异。** 静态函数指针 7.2 vs 7.3 ns，反向调用 7.7 vs 7.6 ns，区间均重叠。后续实验把循环、原生间接调用和 CLR 边界分别计时，并用 C++ 加入同机对照。 [后续实测](docs/benchmark-experiments.md)
 2. **真正的分水岭是调用形式，不是语言。** 反射 121–131 ns 且每次分配 56 B，比函数指针慢约 17 倍。Unity 要 IL2CPP 生成代码、Godot 把反射换成 source generator，本质都是这一条。
 3. **热重载是 ms 级开销，稳态更低。** 首轮装载 5–8 ms（含首次 JIT 与程序集读取），之后 0.15–0.3 ms；卸载 1 ms 量级（首轮 2.4 ms）。5 轮后弱引用全部 dead、托管堆无增长——这两个断言写在宿主里，不满足就非零退出。按 F5 重载脚本在工程上完全可行，两侧差异被噪声淹没。
 4. **顺序采样会骗人，必须交错。** CI 上先跑 Rust（07:24:58）再跑 Zig（07:26:37），得到静态指针 9.0 vs 12.7、反向调用 6.2 vs 12.8（2.06x）；本机同样顺序跑也会复现这个假象。同一台机器交错采样后，两侧立刻落回同一区间。任何「某边快 N%」的说法，先确认它不是漂移。

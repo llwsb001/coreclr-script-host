@@ -109,8 +109,40 @@ jobs:
           python3 tools/ab.py | tee ab.log
 
       - name: Performance regression gate
-        # Linux 的稳态反射倍率低于 M3 的快照，阈值评估见 #22。
-        run: python3 tools/check_perf.py --warn-reflection
+        run: |
+          python3 tools/test_check_perf.py
+          python3 tools/check_perf.py
+
+      - name: Measure boundary and C++ reference
+        run: |
+          bash cpp/build.sh "$RUNNER_TEMP/cpp-script-host"
+          "$RUNNER_TEMP/cpp-script-host" --check-abi
+          lscpu | grep -E '^(Architecture|Model name|Hypervisor vendor):' | tee boundary.log
+          python3 tools/boundary.py --rounds 5 --cpp "$RUNNER_TEMP/cpp-script-host" | tee -a boundary.log
+
+      - name: Collect boundary hardware counters if the runner exposes a PMU
+        run: |
+          if ! compgen -G '/sys/bus/event_source/devices/cpu*' > /dev/null; then
+            echo 'Linux runner 未暴露 CPU PMU' | tee boundary-perf.log
+            exit 0
+          fi
+          if ! perf version >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y linux-tools-generic
+            perf_bins=(/usr/lib/linux-tools-*/perf)
+            export PATH="$(dirname "${perf_bins[0]}"):$PATH"
+          fi
+          probe="$RUNNER_TEMP/boundary-perf-probe.log"
+          if LC_ALL=C perf stat --no-big-num -x ';' -e cycles:u,instructions:u,branch-misses:u -- true 2>"$probe" &&
+             [[ "$(grep -Ec '^[0-9]+;;(cycles|instructions|branch-misses):u;' "$probe")" == 3 ]]; then
+            python3 tools/boundary.py --perf --rounds 3 | tee boundary-perf.log
+          else
+            echo 'Linux runner 无法采集要求的用户态硬件事件' | tee boundary-perf.log
+            cat "$probe" | tee -a boundary-perf.log
+          fi
+
+      - name: Measure instance dispatch
+        run: python3 tools/dispatch.py --rounds 2 --repeats 2 | tee dispatch.log
 
       - name: Verify runtimeconfig variants
         run: |
@@ -151,6 +183,9 @@ jobs:
             exceptions.log
             compare.log
             ab.log
+            boundary.log
+            boundary-perf.log
+            dispatch.log
             runtime-variants.log
           if-no-files-found: ignore
           retention-days: 14
