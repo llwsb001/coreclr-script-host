@@ -342,6 +342,8 @@ pub fn main(init: std.process.Init) !void {
     // 写进 bench.json 就成了假数据。
     const first_call_ms = msSince(t_first);
     wprint("  第一次调用  {d:.3} ms\n", .{first_call_ms});
+    // 防回归：首次调用只是一次跨边界调用 + 一点点 JIT，不该比整段程序集装载还慢。
+    if (first_call_ms > load_ms) return error.FirstCallMeasurementSuspect;
 
     wprint("\n=== 3. 宿主 → C#（含跨边界）===\n", .{});
     const N: u64 = 2_000_000;
