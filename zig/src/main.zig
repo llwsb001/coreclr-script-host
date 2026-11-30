@@ -181,8 +181,15 @@ fn libhostfxrName() []const u8 {
 
 const Located = struct { dll: []const u8, repo_root: []const u8 };
 
+fn absoluteOverride(alloc: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+    if (builtin.os.tag == .windows) return Path.resolve(alloc, &.{ cwd, path });
+    // Unix 的 .. 必须在文件系统解析完前面的符号链接后处理。
+    if (Path.isAbsolute(path)) return path;
+    return Path.join(alloc, &.{ cwd, path });
+}
+
 fn findAssembly(io: Io, alloc: Allocator, cwd: []const u8, override: ?[]const u8) !Located {
-    if (override) |path| return .{ .dll = try Path.resolve(alloc, &.{ cwd, path }), .repo_root = cwd };
+    if (override) |path| return .{ .dll = try absoluteOverride(alloc, cwd, path), .repo_root = cwd };
     var dir = cwd;
     var depth: usize = 0;
     while (depth < 6) : (depth += 1) {
@@ -292,7 +299,7 @@ fn startHost(
     const located = try findAssembly(io, alloc, cwd, env.get("SCRIPTHOST_ASSEMBLY"));
     const assembly_dir = Path.dirname(located.dll) orelse return error.AssemblyPathMissingDirectory;
     const config_path = if (env.get("SCRIPTHOST_RUNTIMECONFIG")) |path|
-        try Path.resolve(alloc, &.{ cwd, path })
+        try absoluteOverride(alloc, cwd, path)
     else
         try Path.join(alloc, &.{ assembly_dir, "GameScripts.runtimeconfig.json" });
     const cfg = try hostString(alloc, config_path);

@@ -206,6 +206,15 @@ jobs:
           ./zig/zig-out/bin/script-host | tee zig/bench.log
           grep -q '\.NET 10\.' rust/bench.log
           grep -q '\.NET 10\.' zig/bench.log
+      - name: Verify relative paths through a symlink
+        run: |
+          host="$PWD/zig/zig-out/bin/script-host"
+          fixture="$(mktemp -d "$RUNNER_TEMP/host-path.XXXXXX")"
+          ln -s "$PWD/shared/dotnet/bin/Release/net10.0" "$fixture/via"
+          cd "$fixture"
+          export SCRIPTHOST_ASSEMBLY=via/../net10.0/GameScripts.dll
+          export SCRIPTHOST_RUNTIMECONFIG=via/../net10.0/GameScripts.runtimeconfig.json
+          "$host" --check-abi
 
   windows:
     name: Windows x64 hosts
