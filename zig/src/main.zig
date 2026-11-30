@@ -82,6 +82,7 @@ fn apiElapsed() callconv(.c) f64 {
 }
 
 fn apiRegister(id: i32, fp: ?*anyopaque) callconv(.c) i32 {
+    if (g_script_count >= g_scripts.len) return -1; // 定长表，不静默越界
     g_scripts[g_script_count] = .{ .id = id, .ptr = @intFromPtr(fp) };
     g_script_count += 1;
     wprint("    [host] register id={d} ptr=0x{x}\n", .{ id, @intFromPtr(fp) });
@@ -154,7 +155,9 @@ fn libhostfxrName() []const u8 {
     };
 }
 
-fn findAssembly(io: Io, alloc: Allocator) ![]const u8 {
+const Located = struct { dll: []const u8, repo_root: []const u8 };
+
+fn findAssembly(io: Io, alloc: Allocator) !Located {
     var buf: [4096]u8 = undefined;
     const n = try std.process.currentPath(io, &buf);
     var dir: []const u8 = buf[0..n];
@@ -165,11 +168,14 @@ fn findAssembly(io: Io, alloc: Allocator) ![]const u8 {
             "{s}/shared/dotnet/bin/Release/net10.0/GameScripts.dll",
             .{dir},
         );
-        Io.Dir.accessAbsolute(io, cand, .{}) catch {
+        if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
+            // dir 是仓库根，bench.json 的输出位置靠它定位，跟 Rust 的
+            // CARGO_MANIFEST_DIR 对齐，这样从任何目录运行结果都落在 zig/ 下。
+            // 注意 dir 指向函数栈上的 buf，必须 dupe 出去。
+            return .{ .dll = cand, .repo_root = try alloc.dupe(u8, dir) };
+        } else |_| {
             dir = std.fs.path.dirname(dir) orelse return error.AssemblyNotFound;
-            continue;
-        };
-        return cand;
+        }
     }
     return error.AssemblyNotFound;
 }
@@ -180,6 +186,7 @@ const Host = struct {
     lib: std.DynLib,
     load: LoadAsmGetFnPtr,
     assembly: []const u8,
+    repo_root: []const u8,
     alloc: Allocator,
 
     fn function(self: *Host, type_name: []const u8, method: []const u8) !*anyopaque {
@@ -213,8 +220,8 @@ fn startHost(
     const get_delegate = lib.lookup(GetRuntimeDelegate, "hostfxr_get_runtime_delegate") orelse
         return error.SymbolMissing;
 
-    const assembly = try findAssembly(io, alloc);
-    const cfg = try std.fmt.allocPrintSentinel(alloc, "{s}", .{try dirOf(alloc, assembly, "GameScripts.runtimeconfig.json")}, 0);
+    const located = try findAssembly(io, alloc);
+    const cfg = try std.fmt.allocPrintSentinel(alloc, "{s}", .{try dirOf(alloc, located.dll, "GameScripts.runtimeconfig.json")}, 0);
 
     var handle: ?*anyopaque = null;
     const rc = init_fn(cfg.ptr, null, &handle);
@@ -231,7 +238,8 @@ fn startHost(
         .host = .{
             .lib = lib,
             .load = @ptrCast(load_ptr.?),
-            .assembly = assembly,
+            .assembly = located.dll,
+            .repo_root = located.repo_root,
             .alloc = alloc,
         },
         .init_ms = msSince(t0),
@@ -330,7 +338,10 @@ pub fn main(init: std.process.Init) !void {
     wprint("\n=== 2. 首次进入脚本（含 JIT）===\n", .{});
     const t_first = nowNs();
     p_static(1, 0.016);
-    wprint("  第一次调用  {d:.3} ms\n", .{msSince(t_first)});
+    // 必须立刻取值：后面再算 msSince(t_first) 会把这中间跑的几十毫秒也算进去，
+    // 写进 bench.json 就成了假数据。
+    const first_call_ms = msSince(t_first);
+    wprint("  第一次调用  {d:.3} ms\n", .{first_call_ms});
 
     wprint("\n=== 3. 宿主 → C#（含跨边界）===\n", .{});
     const N: u64 = 2_000_000;
@@ -394,6 +405,8 @@ pub fn main(init: std.process.Init) !void {
     const heap_before = heap();
     var alc_load: [5]f64 = undefined;
     var alc_unload: [5]f64 = undefined;
+    var max_drift: i64 = 0;
+    var all_dead = true;
     var round: usize = 0;
     while (round < 5) : (round += 1) {
         const t1 = nowNs();
@@ -403,14 +416,44 @@ pub fn main(init: std.process.Init) !void {
         const rc_unload = unload_alc();
         alc_unload[round] = msSince(t2);
         _ = collect();
-        wprint("  第 {d} 轮：装载 {d:.2} ms (rc={d}) | 卸载 {d:.2} ms (rc={d}) | 存活={d}\n", .{
-            round + 1, alc_load[round], rc_load, alc_unload[round], rc_unload, alive(),
+        const still = alive();
+        const drift = heap() - heap_before;
+        if (drift > max_drift) max_drift = drift;
+        if (still != 0) all_dead = false;
+        wprint("  第 {d} 轮：装载 {d:.2} ms (rc={d}) | 卸载 {d:.2} ms (rc={d}) | 存活={d} | 堆漂移={d} KiB\n", .{
+            round + 1, alc_load[round], rc_load, alc_unload[round], rc_unload, still, @divTrunc(drift, 1024),
         });
+        if (rc_load != 0 or rc_unload != 0) return error.AlcRoundFailed;
     }
-    wprint("  托管堆 {d:.1} MB → {d:.1} MB\n", .{
+    wprint("  托管堆 {d:.1} MB → {d:.1} MB（5 轮最大漂移 {d} KiB）\n", .{
         @as(f64, @floatFromInt(heap_before)) / 1048576.0,
         @as(f64, @floatFromInt(heap())) / 1048576.0,
+        @divTrunc(max_drift, 1024),
     });
+    // PLAN 验收标准 5：卸载后弱引用必须为 dead，5 轮托管堆不增长。
+    // 只打印不断言的话，CI 绿也不代表达标。
+    if (!all_dead) return error.AlcNotUnloaded;
+    if (max_drift > 4 * 1024 * 1024) return error.ManagedHeapGrew;
+
+    wprint("\n=== 8. 未捕获异常（子进程验证）===\n", .{});
+    // RawThrow 不带 catch，异常穿过托管/原生边界时运行时必须直接终止进程。
+    // 用子进程验证，父进程才活得下来把结论写进报告。
+    const exe = try std.process.executablePathAlloc(io, arena);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ exe, "--failfast" },
+        .stdout = .ignore,
+        .stderr = .pipe,
+    });
+    var err_buf: [1 << 16]u8 = undefined;
+    var err_reader = child.stderr.?.readerStreaming(io, &err_buf);
+    const err_text = err_reader.interface.allocRemaining(arena, .limited(1 << 20)) catch "";
+    const term = try child.wait(io);
+    const died = switch (term) {
+        .exited => |code| code != 0,
+        else => true, // 被信号带走（CoreCLR failfast 通常是 SIGABRT）
+    };
+    wprint("  终止方式：{f} | 末行：{s}\n", .{ term, lastLine(err_text) });
+    if (!died) return error.UncaughtExceptionDidNotTerminate;
 
     wprint("\n=== 汇总 ===\n", .{});
     wprint("  静态函数指针 {d:.1} ns/call\n", .{b_static.ns});
@@ -438,7 +481,7 @@ pub fn main(init: std.process.Init) !void {
     , .{
         started.init_ms,
         load_ms,
-        msSince(t_first),
+        first_call_ms,
         b_static.ns,
         b_tramp.ns,
         b_reflect.ns,
@@ -449,6 +492,23 @@ pub fn main(init: std.process.Init) !void {
         alc_load[0], alc_load[1], alc_load[2], alc_load[3], alc_load[4],
         alc_unload[0], alc_unload[1], alc_unload[2], alc_unload[3], alc_unload[4],
     });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = "bench.json", .data = json });
-    wprint("\n  指标已写入 bench.json\n", .{});
+    // 默认写到 <仓库根>/zig/bench.json，与 tools/compare.py 的期望一致；
+    // 否则从仓库根直接跑二进制时，bench.json 会掉在仓库根上。
+    const out_path = if (init.environ_map.get("SCRIPTHOST_BENCH_OUT")) |p|
+        p
+    else
+        try std.fmt.allocPrint(arena, "{s}/zig/bench.json", .{host.repo_root});
+    var out_file = try Io.Dir.createFileAbsolute(io, out_path, .{});
+    defer out_file.close(io);
+    try out_file.writeStreamingAll(io, json);
+    wprint("\n  指标已写入 {s}\n", .{out_path});
+}
+
+fn lastLine(text: []const u8) []const u8 {
+    var it = std.mem.splitBackwardsScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len != 0) return t;
+    }
+    return "";
 }
