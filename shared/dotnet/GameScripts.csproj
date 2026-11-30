@@ -8,7 +8,7 @@
     <RootNamespace>ScriptCore</RootNamespace>
     <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <TieredPGO>true</TieredPGO>
+    <TieredCompilation>false</TieredCompilation>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 

@@ -33,6 +33,7 @@ const LoadAsmGetFnPtr = *const fn (
 
 const InitScripts = *const fn (*HostApi) callconv(.c) i32;
 const TickFn = *const fn (i32, f32) callconv(.c) void;
+const ParallelTick = *const fn (*f32, f32) callconv(.c) void;
 const HostCallFn = *const fn (i32) callconv(.c) i64;
 const LoadAlcFn = *const fn ([*]const u8, i32, [*]const u8, i32) callconv(.c) i32;
 const SimpleI64 = *const fn () callconv(.c) i64;
@@ -189,7 +190,7 @@ const Host = struct {
     repo_root: []const u8,
     alloc: Allocator,
 
-    fn function(self: *Host, type_name: []const u8, method: []const u8) !*anyopaque {
+    fn function(self: *Host, type_name: []const u8, method: []const u8) !*align(@alignOf(TickFn)) anyopaque {
         const asm_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{self.assembly}, 0);
         const ty_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}, GameScripts", .{type_name}, 0);
         const m_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{method}, 0);
@@ -199,7 +200,23 @@ const Host = struct {
             wprint("  取函数指针 {s} 失败: 0x{x}\n", .{ method, rc });
             return error.FunctionPointerFailed;
         }
-        return fp.?;
+        return @alignCast(fp.?);
+    }
+
+    fn checkAbiLayout(self: *Host) !void {
+        const layout = [_]usize{
+            @sizeOf(HostApi),
+            @offsetOf(HostApi, "log"),
+            @offsetOf(HostApi, "elapsed"),
+            @offsetOf(HostApi, "register_script"),
+            @offsetOf(HostApi, "report_error"),
+            @offsetOf(HostApi, "touch"),
+        };
+        comptime std.debug.assert(layout.len == @typeInfo(HostApi).@"struct".field_names.len + 1);
+        const Check = *const fn ([*]const usize, i32) callconv(.c) i32;
+        const check: Check = @ptrCast(try self.function("ScriptCore.Bootstrap", "CheckHostApiLayout"));
+        if (check(&layout, layout.len) != 0) return error.HostApiLayoutMismatch;
+        wprint("Zig / C# HostApi 大小和字段偏移一致：{any}\n", .{layout});
     }
 };
 
@@ -237,7 +254,7 @@ fn startHost(
     return .{
         .host = .{
             .lib = lib,
-            .load = @ptrCast(load_ptr.?),
+            .load = @ptrCast(@alignCast(load_ptr.?)),
             .assembly = located.dll,
             .repo_root = located.repo_root,
             .alloc = alloc,
@@ -253,7 +270,36 @@ fn dirOf(alloc: Allocator, file: []const u8, name: []const u8) ![]const u8 {
 
 // ---------------------------------------------------------------- 基准
 
-const Bench = struct { ns: f64, bytes: f64 };
+const sample_count = 20;
+const parallel_workers = 4;
+const parallel_calls = 250_000;
+const parallel_dt: f32 = 1.0 / 64.0;
+
+const Percentiles = struct {
+    count: usize,
+    min: f64,
+    p50: f64,
+    p95: f64,
+
+    fn measure(samples: []f64) Percentiles {
+        std.mem.sort(f64, samples, {}, comptime std.sort.asc(f64));
+        const count = samples.len;
+        return .{
+            .count = count,
+            .min = samples[0],
+            .p50 = (samples[(count - 1) / 2] + samples[count / 2]) / 2.0,
+            .p95 = samples[(count * 95 + 99) / 100 - 1],
+        };
+    }
+
+    pub fn format(self: Percentiles, writer: *Io.Writer) Io.Writer.Error!void {
+        try writer.print("{{\"count\": {d}, \"min\": {d:.3}, \"p50\": {d:.3}, \"p95\": {d:.3}}}", .{
+            self.count, self.min, self.p50, self.p95,
+        });
+    }
+};
+
+const Bench = struct { ns: Percentiles, bytes: Percentiles };
 
 fn benchTicks(
     label: []const u8,
@@ -263,24 +309,72 @@ fn benchTicks(
     snap: SimpleI64,
 ) Bench {
     tick(id, 0.016); // 预热
-    const a0 = snap();
-    const t0 = nowNs();
-    var i: u64 = 0;
-    while (i < iters) : (i += 1) tick(id, 0.016);
-    const dt: f64 = @floatFromInt(nowNs() - t0);
-    const a1 = snap();
     const n: f64 = @floatFromInt(iters);
+    var ns: [sample_count]f64 = undefined;
+    var bytes: [sample_count]f64 = undefined;
+    for (&ns, &bytes) |*ns_sample, *bytes_sample| {
+        const a0 = snap();
+        const t0 = nowNs();
+        for (0..iters) |_| tick(id, 0.016);
+        const dt: f64 = @floatFromInt(nowNs() - t0);
+        ns_sample.* = dt / n;
+        bytes_sample.* = @as(f64, @floatFromInt(snap() - a0)) / n;
+    }
     const b = Bench{
-        .ns = dt / n,
-        .bytes = @as(f64, @floatFromInt(a1 - a0)) / n,
+        .ns = Percentiles.measure(&ns),
+        .bytes = Percentiles.measure(&bytes),
     };
-    wprint("  {s}  {d:.1} ns/call   {d:.1} B/call\n", .{ label, b.ns, b.bytes });
+    wprint("  {s}  {d:.1} ns/call   {d:.1} B/call（p50）\n", .{ label, b.ns.p50, b.bytes.p50 });
     return b;
 }
 
-fn worker(tick: TickFn, per: u64) void {
-    var i: u64 = 0;
-    while (i < per) : (i += 1) tick(1, 0.016);
+const Phase = enum(u8) { waiting, running, cancelled };
+const ParallelStart = struct {
+    ready: std.atomic.Value(usize) = .init(0),
+    phase: std.atomic.Value(Phase) = .init(.waiting),
+};
+const WorkerResult = struct { end: i128, accumulator: f32 };
+
+fn parallelWorker(tick: ParallelTick, start: *ParallelStart, result: *WorkerResult) void {
+    // 每个线程在自己的栈上累加，并在放行前完成 CLR 线程附着和入口预热。
+    var accumulator: f32 = 0;
+    tick(&accumulator, parallel_dt);
+    accumulator = 0;
+    _ = start.ready.fetchAdd(1, .release);
+    var phase = start.phase.load(.acquire);
+    while (phase == .waiting) {
+        std.atomic.spinLoopHint();
+        phase = start.phase.load(.acquire);
+    }
+    if (phase == .cancelled) return;
+    for (0..parallel_calls) |_| tick(&accumulator, parallel_dt);
+    result.* = .{ .end = nowNs(), .accumulator = accumulator };
+}
+
+fn parallelSample(tick: ParallelTick) !f64 {
+    var start: ParallelStart = .{};
+    var threads: [parallel_workers]std.Thread = undefined;
+    var results: [parallel_workers]WorkerResult = undefined;
+    for (&threads, &results, 0..) |*thread, *result, index| {
+        thread.* = std.Thread.spawn(.{}, parallelWorker, .{ tick, &start, result }) catch |err| {
+            start.phase.store(.cancelled, .release);
+            for (threads[0..index]) |spawned| spawned.join();
+            return err;
+        };
+    }
+    while (start.ready.load(.acquire) < parallel_workers) {
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+    const started = nowNs();
+    start.phase.store(.running, .release);
+    for (threads) |thread| thread.join();
+
+    var end = started;
+    for (results) |result| {
+        if (result.accumulator != parallel_calls * parallel_dt) return error.ParallelChecksumMismatch;
+        end = @max(end, result.end);
+    }
+    return @floatFromInt(end - started);
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -296,14 +390,15 @@ pub fn main(init: std.process.Init) !void {
     g_writer = &stdout_writer;
 
     const args = try init.minimal.args.toSlice(arena);
-    const failfast = for (args) |a| {
-        if (std.mem.eql(u8, a, "--failfast")) break true;
-    } else false;
+    const mode = for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--check-abi") or std.mem.eql(u8, arg, "--failfast")) break arg;
+    } else "";
 
     wprint("\n=== 1. 启动 CoreCLR ===\n", .{});
     var started = try startHost(io, arena, init.environ_map);
     const host = &started.host;
     wprint("  runtime init  {d:.2} ms\n", .{started.init_ms});
+    if (std.mem.eql(u8, mode, "--check-abi")) return host.checkAbiLayout();
 
     var api = HostApi{
         .log = &apiLog,
@@ -319,7 +414,7 @@ pub fn main(init: std.process.Init) !void {
     const load_ms = msSince(t0);
     wprint("  load asm + Init  {d:.2} ms (rc={d})\n", .{ load_ms, rc_init });
 
-    if (failfast) {
+    if (std.mem.eql(u8, mode, "--failfast")) {
         wprint("\n=== 危险实验：未捕获异常穿越边界 ===\n", .{});
         const raw: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "RawThrow"));
         raw(0, 0.016);
@@ -367,11 +462,17 @@ pub fn main(init: std.process.Init) !void {
 
     wprint("\n=== 4. C# → 宿主（函数指针表）===\n", .{});
     const hostcall: HostCallFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "HostCallBench"));
-    const t_hc = nowNs();
-    const checksum = hostcall(@intCast(N));
-    const hostcall_ns: f64 = @floatFromInt(nowNs() - t_hc);
-    const hostcall_per = hostcall_ns / @as(f64, @floatFromInt(N));
-    wprint("  {d} 次托管→原生  {d:.1} ns/call (checksum {d})\n", .{ N, hostcall_per, checksum });
+    _ = hostcall(1);
+    var checksum: i64 = 0;
+    var hostcall_rounds: [sample_count]f64 = undefined;
+    for (&hostcall_rounds) |*sample| {
+        const t_hc = nowNs();
+        checksum = hostcall(@intCast(N));
+        const elapsed: f64 = @floatFromInt(nowNs() - t_hc);
+        sample.* = elapsed / @as(f64, @floatFromInt(N));
+    }
+    const hostcall_samples = Percentiles.measure(&hostcall_rounds);
+    wprint("  {d} 次托管→原生  {d:.1} ns/call（p50，checksum {d}）\n", .{ N, hostcall_samples.p50, checksum });
 
     wprint("\n=== 5. 异常边界 ===\n", .{});
     const before = g_errors;
@@ -380,21 +481,19 @@ pub fn main(init: std.process.Init) !void {
     wprint("  捕获 {d} 条，进程存活\n", .{g_errors - before});
 
     wprint("\n=== 6. 多线程并发 ===\n", .{});
-    const workers: usize = 4;
-    const per: u64 = 250_000;
-    const t_mt = nowNs();
-    var threads: [4]std.Thread = undefined;
-    var ti: usize = 0;
-    while (ti < workers) : (ti += 1) {
-        threads[ti] = try std.Thread.spawn(.{}, worker, .{ p_static, per });
+    const parallel_tick: ParallelTick = @ptrCast(try host.function("ScriptCore.Bootstrap", "ParallelTick"));
+    const total: f64 = parallel_workers * parallel_calls;
+    var mt_rounds: [sample_count]f64 = undefined;
+    var throughput_rounds: [sample_count]f64 = undefined;
+    for (&mt_rounds, &throughput_rounds) |*ns, *mops| {
+        const elapsed = try parallelSample(parallel_tick);
+        ns.* = elapsed / total;
+        mops.* = total * 1000.0 / elapsed;
     }
-    for (threads[0..workers]) |th| th.join();
-    const mt_total: f64 = @floatFromInt(workers * per);
-    const mt_secs: f64 = @floatFromInt(nowNs() - t_mt);
-    const mt_ns = mt_secs / mt_total;
-    const mt_mops = mt_total / (mt_secs / 1e9) / 1e6;
-    wprint("  {d} 线程 × {d} 次：{d:.1} ms，{d:.1} ns/次，{d:.1} M 调用/秒\n", .{
-        workers, per, mt_secs / 1e6, mt_ns, mt_mops,
+    const multithread_samples = Percentiles.measure(&mt_rounds);
+    const throughput_samples = Percentiles.measure(&throughput_rounds);
+    wprint("  {d} 线程 × {d} 次 × {d} 轮：p50 {d:.1}、p95 {d:.1} ns/call，吞吐 p50 {d:.1} M 调用/秒\n", .{
+        parallel_workers, parallel_calls, sample_count, multithread_samples.p50, multithread_samples.p95, throughput_samples.p50,
     });
 
     wprint("\n=== 7. 可卸载 ALC 热重载 ===\n", .{});
@@ -457,11 +556,16 @@ pub fn main(init: std.process.Init) !void {
     wprint("  终止方式：{f} | 末行：{s}\n", .{ term, lastLine(err_text) });
     if (!died) return error.UncaughtExceptionDidNotTerminate;
 
+    var alc_load_rounds = alc_load;
+    var alc_unload_rounds = alc_unload;
+    const alc_load_samples = Percentiles.measure(&alc_load_rounds);
+    const alc_unload_samples = Percentiles.measure(&alc_unload_rounds);
+
     wprint("\n=== 汇总 ===\n", .{});
-    wprint("  静态函数指针 {d:.1} ns/call\n", .{b_static.ns});
-    wprint("  跳板 + 字典  {d:.1} ns/call\n", .{b_tramp.ns});
+    wprint("  静态函数指针 {d:.1} ns/call\n", .{b_static.ns.p50});
+    wprint("  跳板 + 字典  {d:.1} ns/call\n", .{b_tramp.ns.p50});
     wprint("  反射 Invoke  {d:.1} ns/call（{d:.0} B/call，{d:.1}x）\n", .{
-        b_reflect.ns, b_reflect.bytes, b_reflect.ns / b_static.ns,
+        b_reflect.ns.p50, b_reflect.bytes.p50, b_reflect.ns.p50 / b_static.ns.p50,
     });
 
     const json = try std.fmt.allocPrint(arena,
@@ -477,22 +581,50 @@ pub fn main(init: std.process.Init) !void {
         \\  "multithread_ns": {d:.1},
         \\  "multithread_mops": {d:.1},
         \\  "alc_load_ms": [{d:.2}, {d:.2}, {d:.2}, {d:.2}, {d:.2}],
-        \\  "alc_unload_ms": [{d:.2}, {d:.2}, {d:.2}, {d:.2}, {d:.2}]
+        \\  "alc_unload_ms": [{d:.2}, {d:.2}, {d:.2}, {d:.2}, {d:.2}],
+        \\  "samples": {{
+        \\    "static_ns": {f},
+        \\    "trampoline_ns": {f},
+        \\    "reflection_ns": {f},
+        \\    "reflection_bytes": {f},
+        \\    "hostcall_ns": {f},
+        \\    "multithread_ns": {f},
+        \\    "multithread_mops": {f},
+        \\    "alc_load_ms": {f},
+        \\    "alc_unload_ms": {f}
+        \\  }}
         \\}}
         \\
     , .{
         started.init_ms,
         load_ms,
         first_call_ms,
+        b_static.ns.p50,
+        b_tramp.ns.p50,
+        b_reflect.ns.p50,
+        b_reflect.bytes.p50,
+        hostcall_samples.p50,
+        multithread_samples.p50,
+        throughput_samples.p50,
+        alc_load[0],
+        alc_load[1],
+        alc_load[2],
+        alc_load[3],
+        alc_load[4],
+        alc_unload[0],
+        alc_unload[1],
+        alc_unload[2],
+        alc_unload[3],
+        alc_unload[4],
         b_static.ns,
         b_tramp.ns,
         b_reflect.ns,
         b_reflect.bytes,
-        hostcall_per,
-        mt_ns,
-        mt_mops,
-        alc_load[0], alc_load[1], alc_load[2], alc_load[3], alc_load[4],
-        alc_unload[0], alc_unload[1], alc_unload[2], alc_unload[3], alc_unload[4],
+        hostcall_samples,
+        multithread_samples,
+        throughput_samples,
+        alc_load_samples,
+        alc_unload_samples,
     });
     // 默认写到 <仓库根>/zig/bench.json，与 tools/compare.py 的期望一致；
     // 否则从仓库根直接跑二进制时，bench.json 会掉在仓库根上。
