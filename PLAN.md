@@ -37,7 +37,7 @@
 
 | 指标 | 单位 | 说明 |
 |---|---|---|
-| `runtime_init_ms` | ms | `hostfxr_initialize_for_runtime_config` 到拿到 handle |
+| `runtime_init_ms` | ms | 从查找并加载 hostfxr 到取得 CoreCLR 委托并关闭初始化上下文 |
 | `load_asm_ms` | ms | 加载程序集并执行 `Init` |
 | `first_call_ms` | ms | 首次进入脚本（含 JIT） |
 | `static_ns` | ns/call | 静态 `UnmanagedCallersOnly` 直接调用 |

@@ -35,6 +35,7 @@ fn hostString(alloc: Allocator, value: []const u8) ![:0]HostChar {
 
 const InitForRuntimeConfig = *const fn ([*:0]const HostChar, ?*const anyopaque, *?*anyopaque) callconv(.c) i32;
 const GetRuntimeDelegate = *const fn (?*anyopaque, i32, *?*anyopaque) callconv(.c) i32;
+const CloseHostContext = *const fn (*anyopaque) callconv(.c) i32;
 const LoadAsmGetFnPtr = *const fn (
     [*:0]const HostChar,
     [*:0]const HostChar,
@@ -53,6 +54,7 @@ const SimpleI64 = *const fn () callconv(.c) i64;
 const SimpleI32 = *const fn () callconv(.c) i32;
 
 const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: i32 = 5;
+const success_host_already_initialized: i32 = 1;
 /// `UNMANAGEDCALLERSONLY_METHOD`
 const unmanaged_callers_only: DelegateName = @ptrFromInt(std.math.maxInt(usize));
 
@@ -63,7 +65,7 @@ var g_writer: ?*Io.File.Writer = null;
 var g_start_ns: i128 = 0;
 var g_errors: u32 = 0;
 
-const Script = struct { id: i32, ptr: usize };
+const Script = struct { id: i32, tick: TickFn };
 var g_scripts: [16]Script = undefined;
 var g_script_count: usize = 0;
 
@@ -96,11 +98,23 @@ fn apiElapsed() callconv(.c) f64 {
 }
 
 fn apiRegister(id: i32, fp: ?*anyopaque) callconv(.c) i32 {
+    const entry = fp orelse return -1;
+    for (g_scripts[0..g_script_count]) |script| {
+        if (script.id == id) return -1;
+    }
     if (g_script_count >= g_scripts.len) return -1; // 定长表，不静默越界
-    g_scripts[g_script_count] = .{ .id = id, .ptr = @intFromPtr(fp) };
+    g_scripts[g_script_count] = .{ .id = id, .tick = @ptrCast(@alignCast(entry)) };
     g_script_count += 1;
-    wprint("    [host] register id={d} ptr=0x{x}\n", .{ id, @intFromPtr(fp) });
+    wprint("    [host] register id={d} ptr=0x{x}\n", .{ id, @intFromPtr(entry) });
     return @intCast(g_script_count);
+}
+
+fn registeredTick(id: i32) !TickFn {
+    for (g_scripts[0..g_script_count]) |script| {
+        if (script.id == id) return script.tick;
+    }
+    wprint("  脚本 {d} 未注册\n", .{id});
+    return error.ScriptNotRegistered;
 }
 
 fn apiReportError(id: i32, msg: [*]const u8, len: i32) callconv(.c) void {
@@ -179,7 +193,7 @@ fn libhostfxrName() []const u8 {
     };
 }
 
-const Located = struct { dll: []const u8, repo_root: []const u8 };
+const Located = struct { dll: []const u8, repo_root: ?[]const u8 };
 
 fn absoluteOverride(alloc: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
     if (builtin.os.tag == .windows) return Path.resolve(alloc, &.{ cwd, path });
@@ -189,19 +203,21 @@ fn absoluteOverride(alloc: Allocator, cwd: []const u8, path: []const u8) ![]cons
 }
 
 fn findAssembly(io: Io, alloc: Allocator, cwd: []const u8, override: ?[]const u8) !Located {
-    if (override) |path| return .{ .dll = try absoluteOverride(alloc, cwd, path), .repo_root = cwd };
+    const assembly = if (override) |path| try absoluteOverride(alloc, cwd, path) else null;
     var dir = cwd;
     var depth: usize = 0;
     while (depth < 6) : (depth += 1) {
-        const cand = try Path.join(alloc, &.{ dir, "shared", "dotnet", "bin", "Release", "net10.0", "GameScripts.dll" });
-        if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
-            // dir 是仓库根，bench.json 的输出位置靠它定位，跟 Rust 的
-            // CARGO_MANIFEST_DIR 对齐，这样从任何目录运行结果都落在 zig/ 下。
-            return .{ .dll = cand, .repo_root = dir };
+        const marker = if (assembly == null)
+            try Path.join(alloc, &.{ dir, "shared", "dotnet", "bin", "Release", "net10.0", "GameScripts.dll" })
+        else
+            try Path.join(alloc, &.{ dir, "shared", "dotnet", "GameScripts.csproj" });
+        if (Io.Dir.accessAbsolute(io, marker, .{})) |_| {
+            return .{ .dll = assembly orelse marker, .repo_root = dir };
         } else |_| {
-            dir = Path.dirname(dir) orelse return error.AssemblyNotFound;
+            dir = Path.dirname(dir) orelse break;
         }
     }
+    if (assembly) |dll| return .{ .dll = dll, .repo_root = null };
     return error.AssemblyNotFound;
 }
 
@@ -242,8 +258,12 @@ const Host = struct {
     lib: NativeLibrary,
     load: LoadAsmGetFnPtr,
     assembly: []const u8,
-    repo_root: []const u8,
+    repo_root: ?[]const u8,
     alloc: Allocator,
+
+    fn deinit(self: *Host) void {
+        self.lib.close();
+    }
 
     fn function(self: *Host, type_name: []const u8, method: []const u8) !*align(@alignOf(TickFn)) anyopaque {
         const asm_z = try hostString(self.alloc, self.assembly);
@@ -281,18 +301,7 @@ fn startHost(
     alloc: Allocator,
     env: *std.process.Environ.Map,
 ) !struct { host: Host, init_ms: f64 } {
-    const t0 = nowNs();
     const root = try findDotnetRoot(io, alloc, env);
-    const fxr = try newestHostfxr(io, alloc, root);
-    wprint("  hostfxr : {s}\n", .{fxr});
-
-    var lib = try openLibrary(alloc, fxr);
-    errdefer lib.close();
-    const init_fn = lib.lookup(InitForRuntimeConfig, "hostfxr_initialize_for_runtime_config") orelse
-        return error.SymbolMissing;
-    const get_delegate = lib.lookup(GetRuntimeDelegate, "hostfxr_get_runtime_delegate") orelse
-        return error.SymbolMissing;
-
     var cwd_buf: [4096]u8 = undefined;
     const cwd_len = try std.process.currentPath(io, &cwd_buf);
     const cwd = try alloc.dupe(u8, cwd_buf[0..cwd_len]);
@@ -302,18 +311,41 @@ fn startHost(
         try absoluteOverride(alloc, cwd, path)
     else
         try Path.join(alloc, &.{ assembly_dir, "GameScripts.runtimeconfig.json" });
+
+    const t0 = nowNs();
+    const fxr = try newestHostfxr(io, alloc, root);
+    wprint("  hostfxr : {s}\n", .{fxr});
+    var lib = try openLibrary(alloc, fxr);
+    errdefer lib.close();
+    const init_fn = lib.lookup(InitForRuntimeConfig, "hostfxr_initialize_for_runtime_config") orelse
+        return error.SymbolMissing;
+    const get_delegate = lib.lookup(GetRuntimeDelegate, "hostfxr_get_runtime_delegate") orelse
+        return error.SymbolMissing;
+    const close_context = lib.lookup(CloseHostContext, "hostfxr_close") orelse
+        return error.SymbolMissing;
     const cfg = try hostString(alloc, config_path);
 
     var handle: ?*anyopaque = null;
     const rc = init_fn(cfg.ptr, null, &handle);
-    if (rc != 0 or handle == null) {
+    if (rc < 0 or handle == null) {
         wprint("  hostfxr_initialize_for_runtime_config 失败: 0x{x}\n", .{rc});
         return error.RuntimeInitFailed;
     }
+    const context = handle.?;
+    if (rc != 0 and rc != success_host_already_initialized) {
+        _ = close_context(context);
+        wprint("  已启动的 CoreCLR 与请求的运行时属性不一致: 0x{x}\n", .{rc});
+        return error.RuntimePropertiesMismatch;
+    }
 
     var load_ptr: ?*anyopaque = null;
-    const rc2 = get_delegate(handle, HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER, &load_ptr);
+    const rc2 = get_delegate(context, HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER, &load_ptr);
+    const close_rc = close_context(context);
     if (rc2 != 0 or load_ptr == null) return error.DelegateFailed;
+    if (close_rc != 0) {
+        wprint("  hostfxr_close 失败: 0x{x}\n", .{close_rc});
+        return error.CloseHostContextFailed;
+    }
 
     return .{
         .host = .{
@@ -325,6 +357,19 @@ fn startHost(
         },
         .init_ms = msSince(t0),
     };
+}
+
+fn checkHostReuse(io: Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
+    var second: Host = undefined;
+    {
+        var first = (try startHost(io, alloc, env)).host;
+        defer first.deinit();
+        try first.checkAbiLayout();
+        second = (try startHost(io, alloc, env)).host;
+    }
+    defer second.deinit();
+    try second.checkAbiLayout();
+    wprint("  第二个宿主复用 CoreCLR，释放第一个宿主后仍可调用\n", .{});
 }
 
 // ---------------------------------------------------------------- 基准
@@ -410,15 +455,7 @@ fn runNativeBoundary(phase: BoundaryPhase, iterations: i32) !bool {
 fn runManagedBoundary(host: *Host, phase: BoundaryPhase, iterations: i32) !void {
     switch (phase) {
         .managed => boundaryTick(@ptrCast(try host.function("ScriptCore.Bootstrap", "BoundaryTick")), iterations),
-        .static => {
-            for (g_scripts[0..g_script_count]) |script| {
-                if (script.id == 1) {
-                    boundaryTick(@ptrFromInt(script.ptr), iterations);
-                    return;
-                }
-            }
-            return error.StaticTickNotRegistered;
-        },
+        .static => boundaryTick(try registeredTick(1), iterations),
         .hostcall => {
             const call: HostCallFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "HostCallBench"));
             _ = call(100_000);
@@ -570,16 +607,18 @@ pub fn main(init: std.process.Init) !void {
         boundary_phase = phase;
     }
     const mode = for (args[1..]) |arg| {
-        const modes = [_][]const u8{ "--check-abi", "--check-lifetimes", "--guarded-throw", "--failfast", "--native-throw" };
+        const modes = [_][]const u8{ "--check-abi", "--check-host-reuse", "--check-lifetimes", "--guarded-throw", "--failfast", "--native-throw" };
         for (modes) |candidate| {
             if (std.mem.eql(u8, arg, candidate)) break;
         } else continue;
         break arg;
     } else "";
+    if (std.mem.eql(u8, mode, "--check-host-reuse")) return checkHostReuse(io, arena, init.environ_map);
 
     wprint("\n=== 1. 启动 CoreCLR ===\n", .{});
     var started = try startHost(io, arena, init.environ_map);
     const host = &started.host;
+    defer host.deinit();
     wprint("  runtime init  {d:.2} ms\n", .{started.init_ms});
     if (std.mem.eql(u8, mode, "--check-abi")) return host.checkAbiLayout();
     if (std.mem.eql(u8, mode, "--check-lifetimes")) return checkLifetimes(host);
@@ -609,10 +648,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const p_static: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "StaticTick"));
-    const p_tramp: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "TrampolineTick"));
-    const p_reflect: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "ReflectTick"));
-    const p_throw: TickFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "GuardedThrowTick"));
+    const p_static = try registeredTick(1);
+    const p_tramp = try registeredTick(2);
+    const p_reflect = try registeredTick(3);
+    const p_throw = try registeredTick(4);
     if (std.mem.eql(u8, mode, "--guarded-throw")) return checkGuardedThrow(p_throw);
     const snap: SimpleI64 = @ptrCast(try host.function("ScriptCore.Bootstrap", "AllocSnapshot"));
     const heap: SimpleI64 = @ptrCast(try host.function("ScriptCore.Bootstrap", "ManagedHeap"));
@@ -817,13 +856,14 @@ pub fn main(init: std.process.Init) !void {
         alc_load_samples,
         alc_unload_samples,
     });
-    // 默认写到 <仓库根>/zig/bench.json，与 tools/compare.py 的期望一致；
-    // 否则从仓库根直接跑二进制时，bench.json 会掉在仓库根上。
+    // 仓库外持有程序集路径覆盖的调用者可以直接在工作目录取结果。
     const out_path = if (init.environ_map.get("SCRIPTHOST_BENCH_OUT")) |p|
         p
+    else if (host.repo_root) |root|
+        try Path.join(arena, &.{ root, "zig", "bench.json" })
     else
-        try Path.join(arena, &.{ host.repo_root, "zig", "bench.json" });
-    var out_file = try Io.Dir.createFileAbsolute(io, out_path, .{});
+        "bench.json";
+    var out_file = try Io.Dir.cwd().createFile(io, out_path, .{});
     defer out_file.close(io);
     try out_file.writeStreamingAll(io, json);
     wprint("\n  指标已写入 {s}\n", .{out_path});
