@@ -68,4 +68,4 @@ static Action<float> MakeWeakTick(IScript script)
 | `UnmanagedCallersOnly` 入口抛出且未捕获 | `RawThrow` 记录 `InvalidOperationException`，随后收到 `SIGABRT` | 同左 |
 | C++ 回调进入托管 `try` 后抛出 `std::runtime_error` | C++ 运行时报告未捕获，收到 `SIGABRT` | 同左 |
 
-探针读取子进程的真实终止状态。POSIX 信号编号是 6，Python `subprocess` 返回 −6，shell 通常显示 134。C++ 探针同时放置了托管和原生 catch，以区分异常被捕获的位置。跨语言调用时应在异常产生的一侧捕获，并通过返回值或回调上报。
+独立探针和普通基准都检查未捕获托管异常对应的终止信号与异常类型。Linux 和 macOS 的 `SIGABRT` 编号是 6，Python `subprocess` 返回 −6，shell 通常显示 134。C++ 探针同时放置了托管和原生 catch，以区分异常被捕获的位置。跨语言调用时应在异常产生的一侧捕获，并通过返回值或回调上报。

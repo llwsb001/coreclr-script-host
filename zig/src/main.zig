@@ -592,12 +592,12 @@ pub fn main(init: std.process.Init) !void {
     var err_reader = child.stderr.?.readerStreaming(io, &err_buf);
     const err_text = err_reader.interface.allocRemaining(arena, .limited(1 << 20)) catch "";
     const term = try child.wait(io);
-    const died = switch (term) {
-        .exited => |code| code != 0,
-        else => true, // 被信号带走（CoreCLR failfast 通常是 SIGABRT）
+    const aborted = switch (term) {
+        .signal => |signal| signal == .ABRT,
+        else => false,
     };
     wprint("  终止方式：{f} | 末行：{s}\n", .{ term, lastLine(err_text) });
-    if (!died or std.mem.find(u8, err_text, "uncaught across boundary") == null) {
+    if (!aborted or std.mem.find(u8, err_text, "InvalidOperationException: uncaught across boundary") == null) {
         return error.UnexpectedManagedExceptionResult;
     }
 

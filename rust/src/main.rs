@@ -12,6 +12,8 @@ use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::Write;
 use std::mem::{offset_of, size_of};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -686,8 +688,16 @@ fn main() -> Result<()> {
         out.status,
         stderr.lines().last().unwrap_or("")
     );
-    if out.status.success() || !stderr.contains("uncaught across boundary") {
-        bail!("子进程未显示预期的未捕获托管异常：{stderr}");
+    // Linux 和 macOS 的 SIGABRT 都是 6。
+    #[cfg(unix)]
+    let aborted = out.status.signal() == Some(6);
+    #[cfg(not(unix))]
+    let aborted = !out.status.success();
+    if !aborted || !stderr.contains("InvalidOperationException: uncaught across boundary") {
+        bail!(
+            "子进程未按预期因未捕获托管异常终止（{}）：{stderr}",
+            out.status
+        );
     }
 
     let static_ns = static_samples.p50;
