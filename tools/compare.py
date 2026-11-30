@@ -5,6 +5,7 @@
 """
 
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -19,6 +20,8 @@ ROWS = [
     ("hostcall_ns", "C# → 宿主", "ns/call"),
     ("multithread_ns", "4 线程并发", "ns/call"),
     ("multithread_mops", "4 线程吞吐", "M 调用/秒"),
+    ("alc_load_ms", "ALC 装载", "ms"),
+    ("alc_unload_ms", "ALC 卸载", "ms"),
 ]
 
 
@@ -38,6 +41,8 @@ def median_or_snapshot(data: dict, key: str) -> float | None:
     if stats is not None:
         return stats["p50"]
     value = data.get(key)
+    if isinstance(value, list) and value:
+        return statistics.median(value)
     return value if isinstance(value, (float, int)) else None
 
 
@@ -60,7 +65,7 @@ def fmt(v, precision: int = 1) -> str:
 def main() -> None:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     rust, zig = load(root, "rust"), load(root, "zig")
-    print("\n各指标取 p50，旧格式沿用单次快照。")
+    print("\n重复采样的指标取 p50，单次采样的指标显示原值。")
     print(f"\n{'指标':<22}{'Rust':>14}{'Zig':>14}{'Zig/Rust':>12}")
     print("-" * 64)
     for key, label, unit in ROWS:
@@ -68,12 +73,6 @@ def main() -> None:
         ratio = metric_ratio(rust, zig, key)
         precision = 3 if unit == "ms" else 1
         print(f"{label + ' (' + unit + ')':<22}{fmt(r, precision):>14}{fmt(z, precision):>14}{ratio:>12}")
-
-    print("\n热重载（连续 5 轮）")
-    for key, label in (("alc_load_ms", "装载"), ("alc_unload_ms", "卸载")):
-        r, z = rust.get(key), zig.get(key)
-        if r and z:
-            print(f"  {label}  Rust 均值 {sum(r)/len(r):.2f} ms | Zig 均值 {sum(z)/len(z):.2f} ms")
 
     print("\nZig/Rust 为数值比。耗时越低越好，吞吐量越高越好。")
 

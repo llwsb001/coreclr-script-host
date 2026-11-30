@@ -18,14 +18,10 @@ def distribution(data: dict, key: str, precision: int) -> str:
 def main() -> None:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     rust, zig = load(root, "rust"), load(root, "zig")
-    print("\n各指标显示 p50（min–p95）。单个数值来自一次进程启动或旧格式快照。\n")
+    print("\n有采样分布的指标显示 p50（min–p95）。\n")
     print(f"{'指标':<24}  {'Rust':>24}  {'Zig':>24}  {'Zig/Rust':>10}")
     print("-" * 88)
-    for key, label, unit in [
-        *ROWS,
-        ("alc_load_ms", "ALC 装载", "ms"),
-        ("alc_unload_ms", "ALC 卸载", "ms"),
-    ]:
+    for key, label, unit in ROWS:
         precision = 3 if unit == "ms" else 1
         print(f"{label + ' (' + unit + ')':<24}  "
               f"{distribution(rust, key, precision):>24}  {distribution(zig, key, precision):>24}  "
