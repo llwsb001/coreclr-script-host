@@ -132,8 +132,15 @@ jobs:
             perf_bins=(/usr/lib/linux-tools-*/perf)
             export PATH="$(dirname "${perf_bins[0]}"):$PATH"
           fi
+          paranoid="$(sysctl -n kernel.perf_event_paranoid)"
+          if (( paranoid > 2 )); then
+            # 在临时 runner 上开放进程级用户态计数，步骤结束后恢复。
+            sudo sysctl -w kernel.perf_event_paranoid=2
+            trap 'sudo sysctl -w kernel.perf_event_paranoid="$paranoid"' EXIT
+          fi
           probe="$RUNNER_TEMP/boundary-perf-probe.log"
-          if LC_ALL=C perf stat --no-big-num -x ';' -e cycles:u,instructions:u,branch-misses:u -- true 2>"$probe" &&
+          if LC_ALL=C perf stat --no-inherit --no-big-num -x ';' -e cycles:u,instructions:u,branch-misses:u \
+             -- bash -c 'for ((i = 0; i < 50000; i++)); do :; done' 2>"$probe" &&
              [[ "$(grep -Ec '^[0-9]+;;(cycles|instructions|branch-misses):u;' "$probe")" == 3 ]]; then
             python3 tools/boundary.py --perf --rounds 3 | tee boundary-perf.log
           else
