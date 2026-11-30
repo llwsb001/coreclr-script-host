@@ -339,6 +339,7 @@ const Percentiles = struct {
     min: f64,
     p50: f64,
     p95: f64,
+    max: f64,
 
     fn measure(samples: []f64) Percentiles {
         std.mem.sort(f64, samples, {}, comptime std.sort.asc(f64));
@@ -348,6 +349,7 @@ const Percentiles = struct {
             .min = samples[0],
             .p50 = (samples[(count - 1) / 2] + samples[count / 2]) / 2.0,
             .p95 = samples[(count * 95 + 99) / 100 - 1],
+            .max = samples[count - 1],
         };
     }
 
@@ -359,6 +361,76 @@ const Percentiles = struct {
 };
 
 const Bench = struct { ns: Percentiles, bytes: Percentiles };
+
+const BoundaryPhase = enum { loop, native, native_endbr, managed, static, hostcall };
+
+noinline fn nativeTick(_: i32, _: f32) callconv(.c) void {
+    asm volatile ("");
+}
+
+fn nativeTickX64() callconv(.naked) void {
+    asm volatile ("retq");
+}
+
+fn nativeEndbrTick() callconv(.naked) void {
+    asm volatile ("endbr64\n\tretq");
+}
+
+fn boundaryReport(start: i128, iterations: i32) void {
+    const elapsed: f64 = @floatFromInt(nowNs() - start);
+    wprint("boundary_ns={d:.6}\n", .{elapsed / @as(f64, @floatFromInt(iterations))});
+}
+
+noinline fn boundaryTick(tick: TickFn, iterations: i32) void {
+    std.mem.doNotOptimizeAway(tick);
+    for (0..100_000) |_| tick(1, 0.016);
+    const start = nowNs();
+    for (0..@intCast(iterations)) |_| tick(1, 0.016);
+    boundaryReport(start, iterations);
+}
+
+fn runNativeBoundary(phase: BoundaryPhase, iterations: i32) !bool {
+    switch (phase) {
+        .loop => {
+            const start = nowNs();
+            for (0..@intCast(iterations)) |_| asm volatile ("");
+            boundaryReport(start, iterations);
+        },
+        .native => boundaryTick(if (builtin.cpu.arch == .x86_64) @ptrCast(&nativeTickX64) else &nativeTick, iterations),
+        .native_endbr => {
+            if (builtin.cpu.arch != .x86_64) return error.EndbrNeedsX86_64;
+            // 两个裸函数忽略 C ABI 的输入，直接返回。
+            boundaryTick(@ptrCast(&nativeEndbrTick), iterations);
+        },
+        else => return false,
+    }
+    return true;
+}
+
+fn runManagedBoundary(host: *Host, phase: BoundaryPhase, iterations: i32) !void {
+    switch (phase) {
+        .managed => boundaryTick(@ptrCast(try host.function("ScriptCore.Bootstrap", "BoundaryTick")), iterations),
+        .static => {
+            for (g_scripts[0..g_script_count]) |script| {
+                if (script.id == 1) {
+                    boundaryTick(@ptrFromInt(script.ptr), iterations);
+                    return;
+                }
+            }
+            return error.StaticTickNotRegistered;
+        },
+        .hostcall => {
+            const call: HostCallFn = @ptrCast(try host.function("ScriptCore.Bootstrap", "HostCallBench"));
+            _ = call(100_000);
+            const start = nowNs();
+            const checksum = call(iterations);
+            const n: i64 = iterations;
+            if (checksum != @divExact(n * (n + 1), 2)) return error.BoundaryChecksumMismatch;
+            boundaryReport(start, iterations);
+        },
+        else => unreachable,
+    }
+}
 
 fn benchTicks(
     label: []const u8,
@@ -487,6 +559,16 @@ pub fn main(init: std.process.Init) !void {
     g_writer = &stdout_writer;
 
     const args = try init.minimal.args.toSlice(arena);
+    var boundary_phase: ?BoundaryPhase = null;
+    var boundary_iterations: i32 = undefined;
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--boundary")) {
+        if (args.len != 4) return error.ExpectedBoundaryPhaseAndIterations;
+        const phase = std.meta.stringToEnum(BoundaryPhase, args[2]) orelse return error.InvalidBoundaryPhase;
+        boundary_iterations = try std.fmt.parseInt(i32, args[3], 10);
+        if (boundary_iterations <= 0) return error.InvalidBoundaryIterations;
+        if (try runNativeBoundary(phase, boundary_iterations)) return;
+        boundary_phase = phase;
+    }
     const mode = for (args[1..]) |arg| {
         const modes = [_][]const u8{ "--check-abi", "--check-lifetimes", "--guarded-throw", "--failfast", "--native-throw" };
         for (modes) |candidate| {
@@ -517,6 +599,7 @@ pub fn main(init: std.process.Init) !void {
     const load_ms = msSince(t0);
     wprint("  load asm + Init  {d:.2} ms (rc={d})\n", .{ load_ms, rc_init });
     if (rc_init != 0) return error.ScriptInitFailed;
+    if (boundary_phase) |phase| return runManagedBoundary(host, phase, boundary_iterations);
 
     if (std.mem.eql(u8, mode, "--failfast")) {
         wprint("\n=== 危险实验：未捕获异常穿越边界 ===\n", .{});
@@ -562,6 +645,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const b_static = benchTicks("[1] 静态 UnmanagedCallersOnly", N, p_static, 1, snap);
+    if (b_static.bytes.max != 0) {
+        wprint("  静态调用发生托管分配，单轮最高 {d:.9} B/call\n", .{b_static.bytes.max});
+        return error.StaticCallAllocated;
+    }
     const b_tramp = benchTicks("[2] 跳板 + 字典查实例", N, p_tramp, 2, snap);
     const b_reflect = benchTicks("[3] MethodInfo.Invoke", N / 20, p_reflect, 3, snap);
 
