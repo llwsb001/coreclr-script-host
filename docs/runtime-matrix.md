@@ -2,7 +2,7 @@
 
 ## 同一个程序集运行在 .NET 8、9、10
 
-日常构建使用 `net10.0`。CI 另外将 `GameScripts.dll` 编译成 `net8.0` 一次，然后把 DLL、配套配置和同一组双宿主二进制分发给三个作业。各作业安装独立版本的 SDK，打印 DLL 的 SHA-256，并把框架滚动策略限定为同一主次版本下的最新补丁。
+日常构建使用 `net10.0`。CI 另外将 `GameScripts.dll` 编译成 `net8.0` 一次，然后把 DLL、配套配置和同一组双宿主二进制分发给三个作业。共享的 Zig 二进制使用 x86-64 基础指令集。各作业只安装目标版本的 .NET 运行时，打印 DLL 的 SHA-256，并把框架滚动策略限定为同一主次版本下的最新补丁。
 
 ```bash
 dotnet build -c Release shared/dotnet -p:ScriptTargetFramework=net8.0 -o /tmp/coreclr-net8

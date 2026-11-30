@@ -64,7 +64,7 @@ jobs:
           curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/${archive}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
           export PATH="$RUNNER_TEMP/$archive:$PATH"
           zig version
-          zig build -Doptimize=ReleaseFast
+          zig build -Doptimize=ReleaseFast -Dcpu=baseline
 
       - name: Check HostApi ABI layout
         run: |
@@ -154,11 +154,13 @@ jobs:
         framework: ['8.0', '9.0', '10.0']
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - name: Install the isolated .NET runtime
         env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
-        with:
-          dotnet-version: '${{ matrix.framework }}.x'
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          curl -fsSL --retry 3 https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/install-dotnet.sh"
+          bash "$RUNNER_TEMP/install-dotnet.sh" --runtime dotnet --channel "$FRAMEWORK" \
+            --install-dir "$RUNNER_TEMP/dotnet" --no-path
       - uses: actions/download-artifact@v4
         with:
           name: runtime-matrix-fixture
@@ -213,7 +215,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Build script assembly and hosts
+      - name: Build script assembly and Rust host
         shell: pwsh
         run: |
           dotnet build -c Release shared/dotnet
@@ -221,12 +223,16 @@ jobs:
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --release --locked --manifest-path rust/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Zig host
+        shell: pwsh
+        run: |
           $archive = "zig-x86_64-windows-$env:ZIG_VERSION"
           $zip = Join-Path $env:RUNNER_TEMP "$archive.zip"
-          Invoke-WebRequest "https://ziglang.org/download/$env:ZIG_VERSION/$archive.zip" -OutFile $zip
-          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          & (Join-Path $env:RUNNER_TEMP "$archive/zig.exe") build -Doptimize=ReleaseFast --build-file zig/build.zig
+          curl.exe -fsSL --retry 3 "https://ziglang.org/download/$env:ZIG_VERSION/$archive.zip" -o $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:RUNNER_TEMP "$archive/zig.exe") build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --build-file zig/build.zig
       - name: Verify hostfxr on a Unicode path
         shell: pwsh
         run: |
