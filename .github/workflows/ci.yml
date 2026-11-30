@@ -45,7 +45,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Build C# script assembly
         run: dotnet build -c Release shared/dotnet
@@ -62,7 +64,7 @@ jobs:
           curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/${archive}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
           export PATH="$RUNNER_TEMP/$archive:$PATH"
           zig version
-          zig build -Doptimize=ReleaseFast
+          zig build -Doptimize=ReleaseFast -Dcpu=baseline
 
       - name: Check HostApi ABI layout
         run: |
@@ -99,6 +101,31 @@ jobs:
         # Linux 的稳态反射倍率低于 M3 的快照，阈值评估见 #22。
         run: python3 tools/check_perf.py --warn-reflection
 
+      - name: Verify runtimeconfig variants
+        run: |
+          python3 tools/runtime_matrix.py --rounds 1 --out "$RUNNER_TEMP/runtime-variants" | tee runtime-variants.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-variants
+          path: ${{ runner.temp }}/runtime-variants/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Package the shared .NET 8 compatibility fixture
+        run: |
+          dotnet build -c Release shared/dotnet -p:ScriptTargetFramework=net8.0 -o "$RUNNER_TEMP/net8-fixture"
+          tar -czf "$RUNNER_TEMP/runtime-fixture.tar.gz" \
+            rust/target/release/script-host zig/zig-out/bin/script-host \
+            -C "$RUNNER_TEMP" net8-fixture
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-matrix-fixture
+          path: ${{ runner.temp }}/runtime-fixture.tar.gz
+          retention-days: 14
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -113,5 +140,116 @@ jobs:
             exceptions.log
             compare.log
             ab.log
+            runtime-variants.log
           if-no-files-found: ignore
           retention-days: 14
+
+  dotnet-runtime:
+    name: CoreCLR .NET ${{ matrix.framework }}
+    needs: hosts
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: ['8.0', '9.0', '10.0']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the isolated .NET runtime
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+        run: |
+          curl -fsSL --retry 3 https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/install-dotnet.sh"
+          bash "$RUNNER_TEMP/install-dotnet.sh" --runtime dotnet --channel "$FRAMEWORK" \
+            --install-dir "$RUNNER_TEMP/dotnet" --no-path
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-matrix-fixture
+          path: ${{ runner.temp }}/runtime-fixture
+      - name: Run both hosts against the same assembly
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+          DOTNET_ROOT: ${{ runner.temp }}/dotnet
+        run: |
+          tar -xzf "$RUNNER_TEMP/runtime-fixture/runtime-fixture.tar.gz"
+          sha256sum net8-fixture/GameScripts.dll
+          python3 tools/runtime_matrix.py --framework "$FRAMEWORK" \
+            --assembly net8-fixture/GameScripts.dll --out "$RUNNER_TEMP/runtime-result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-result-${{ matrix.framework }}
+          path: ${{ runner.temp }}/runtime-result/
+          retention-days: 14
+
+  macos:
+    name: macOS ARM64 hosts
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build script assembly and hosts
+        run: |
+          dotnet build -c Release shared/dotnet
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --release --locked --manifest-path rust/Cargo.toml
+          archive="zig-aarch64-macos-${ZIG_VERSION}"
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/${archive}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$archive/zig" build -Doptimize=ReleaseFast --build-file zig/build.zig
+      - name: Run both hosts
+        run: |
+          ulimit -c 0
+          ./rust/target/release/script-host --check-abi
+          ./zig/zig-out/bin/script-host --check-abi
+          ./rust/target/release/script-host | tee rust/bench.log
+          ./zig/zig-out/bin/script-host | tee zig/bench.log
+          grep -q '\.NET 10\.' rust/bench.log
+          grep -q '\.NET 10\.' zig/bench.log
+      - name: Verify relative paths through a symlink
+        run: |
+          host="$PWD/zig/zig-out/bin/script-host"
+          fixture="$(mktemp -d "$RUNNER_TEMP/host-path.XXXXXX")"
+          ln -s "$PWD/shared/dotnet/bin/Release/net10.0" "$fixture/via"
+          cd "$fixture"
+          export SCRIPTHOST_ASSEMBLY=via/../net10.0/GameScripts.dll
+          export SCRIPTHOST_RUNTIMECONFIG=via/../net10.0/GameScripts.runtimeconfig.json
+          "$host" --check-abi
+
+  windows:
+    name: Windows x64 hosts
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build script assembly and Rust host
+        shell: pwsh
+        run: |
+          dotnet build -c Release shared/dotnet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --release --locked --manifest-path rust/Cargo.toml
+      - name: Build Zig host
+        shell: pwsh
+        run: |
+          $archive = "zig-x86_64-windows-$env:ZIG_VERSION"
+          $zip = Join-Path $env:RUNNER_TEMP "$archive.zip"
+          curl.exe -fsSL --retry 3 "https://ziglang.org/download/$env:ZIG_VERSION/$archive.zip" -o $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:RUNNER_TEMP "$archive/zig.exe") build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --build-file zig/build.zig
+      - name: Verify hostfxr on a Unicode path
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP '运行时 fixture'
+          New-Item -ItemType Directory -Path $fixture
+          Copy-Item shared/dotnet/bin/Release/net10.0/* $fixture
+          $env:SCRIPTHOST_ASSEMBLY = Join-Path $fixture 'GameScripts.dll'
+          $env:SCRIPTHOST_RUNTIMECONFIG = Join-Path $fixture 'GameScripts.runtimeconfig.json'
+          & ./rust/target/release/script-host.exe --check-abi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./zig/zig-out/bin/script-host.exe --check-abi

@@ -4,7 +4,7 @@
 
 这不是引擎，只有脚本层：运行时装载、脚本注册、双向调用、异常边界、多线程、可卸载 ALC 热重载。
 
-[踩坑清单](docs/pitfalls.md) · [运行时语义实验](docs/runtime-semantics.md)
+[踩坑清单](docs/pitfalls.md) · [运行时语义实验](docs/runtime-semantics.md) · [平台差异](docs/platforms.md) · [运行时矩阵](docs/runtime-matrix.md)
 
 ## 为什么值得做
 

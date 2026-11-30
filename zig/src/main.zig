@@ -7,8 +7,10 @@
 //! 目标 Zig 版本：0.17.0（新版 std.Io 模型，main 接收 std.process.Init）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const Path = std.fs.path;
 
 // ---------------------------------------------------------------- ABI
 
@@ -20,16 +22,27 @@ const HostApi = extern struct {
     touch: *const fn (i64) callconv(.c) i64,
 };
 
-const InitForRuntimeConfig = *const fn ([*:0]const u8, ?*const anyopaque, *?*anyopaque) callconv(.c) i32;
+const HostChar = if (builtin.os.tag == .windows) u16 else u8;
+// UNMANAGEDCALLERSONLY_METHOD 是 -1，Windows 上也必须能表示这个非对齐标记。
+const DelegateName = ?[*:0]align(1) const HostChar;
+const CallingConvention = std.lang.CallingConvention;
+const delegate_abi = if (builtin.os.tag == .windows) CallingConvention.winapi else CallingConvention.c;
+
+fn hostString(alloc: Allocator, value: []const u8) ![:0]HostChar {
+    if (builtin.os.tag == .windows) return std.unicode.wtf8ToWtf16LeAllocZ(alloc, value);
+    return alloc.dupeSentinel(u8, value, 0);
+}
+
+const InitForRuntimeConfig = *const fn ([*:0]const HostChar, ?*const anyopaque, *?*anyopaque) callconv(.c) i32;
 const GetRuntimeDelegate = *const fn (?*anyopaque, i32, *?*anyopaque) callconv(.c) i32;
 const LoadAsmGetFnPtr = *const fn (
-    [*:0]const u8,
-    [*:0]const u8,
-    [*:0]const u8,
-    ?[*:0]const u8,
+    [*:0]const HostChar,
+    [*:0]const HostChar,
+    [*:0]const HostChar,
+    DelegateName,
     ?*anyopaque,
     *?*anyopaque,
-) callconv(.c) i32;
+) callconv(delegate_abi) i32;
 
 const InitScripts = *const fn (*HostApi) callconv(.c) i32;
 const TickFn = *const fn (i32, f32) callconv(.c) void;
@@ -41,7 +54,7 @@ const SimpleI32 = *const fn () callconv(.c) i32;
 
 const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: i32 = 5;
 /// `UNMANAGEDCALLERSONLY_METHOD`
-const unmanaged_callers_only: ?[*:0]const u8 = @ptrFromInt(std.math.maxInt(usize));
+const unmanaged_callers_only: DelegateName = @ptrFromInt(std.math.maxInt(usize));
 
 // ---------------------------------------------------------------- 全局
 
@@ -101,29 +114,39 @@ fn apiTouch(v: i64) callconv(.c) i64 {
 
 // ---------------------------------------------------------------- 路径
 
-fn hasFxr(io: Io, alloc: Allocator, root: []const u8) bool {
-    const p = std.fmt.allocPrint(alloc, "{s}/host/fxr", .{root}) catch return false;
+fn hasFxr(io: Io, alloc: Allocator, root: []const u8) !bool {
+    const p = try Path.join(alloc, &.{ root, "host", "fxr" });
     Io.Dir.accessAbsolute(io, p, .{}) catch return false;
     return true;
 }
 
 fn findDotnetRoot(io: Io, alloc: Allocator, env: *std.process.Environ.Map) ![]const u8 {
     if (env.get("DOTNET_ROOT")) |v| {
-        if (hasFxr(io, alloc, v)) return v;
+        if (try hasFxr(io, alloc, v)) return v;
     }
     if (env.get("HOME")) |home| {
-        const cand = try std.fmt.allocPrint(alloc, "{s}/.dotnet", .{home});
-        if (hasFxr(io, alloc, cand)) return cand;
+        const cand = try Path.join(alloc, &.{ home, ".dotnet" });
+        if (try hasFxr(io, alloc, cand)) return cand;
     }
-    const fixed = [_][]const u8{ "/usr/share/dotnet", "/usr/lib/dotnet" };
+    if (builtin.os.tag == .windows) {
+        if (env.get("ProgramFiles")) |program_files| {
+            const cand = try Path.join(alloc, &.{ program_files, "dotnet" });
+            if (try hasFxr(io, alloc, cand)) return cand;
+        }
+    }
+    const fixed: []const []const u8 = switch (builtin.os.tag) {
+        .windows => &.{},
+        .macos => &.{ "/usr/local/share/dotnet", "/usr/share/dotnet", "/usr/lib/dotnet" },
+        else => &.{ "/usr/share/dotnet", "/usr/lib/dotnet" },
+    };
     for (fixed) |c| {
-        if (hasFxr(io, alloc, c)) return c;
+        if (try hasFxr(io, alloc, c)) return c;
     }
     return error.DotnetRootNotFound;
 }
 
 fn newestHostfxr(io: Io, alloc: Allocator, root: []const u8) ![]const u8 {
-    const fxr_path = try std.fmt.allocPrint(alloc, "{s}/host/fxr", .{root});
+    const fxr_path = try Path.join(alloc, &.{ root, "host", "fxr" });
     var dir = try Io.Dir.openDirAbsolute(io, fxr_path, .{ .iterate = true });
     defer dir.close(io);
 
@@ -145,11 +168,11 @@ fn newestHostfxr(io: Io, alloc: Allocator, root: []const u8) ![]const u8 {
         }
     }
     const name = best orelse return error.HostfxrNotFound;
-    return std.fmt.allocPrint(alloc, "{s}/{s}/{s}", .{ fxr_path, name, libhostfxrName() });
+    return Path.join(alloc, &.{ fxr_path, name, libhostfxrName() });
 }
 
 fn libhostfxrName() []const u8 {
-    return switch (@import("builtin").os.tag) {
+    return switch (builtin.os.tag) {
         .windows => "hostfxr.dll",
         .macos => "libhostfxr.dylib",
         else => "libhostfxr.so",
@@ -158,24 +181,25 @@ fn libhostfxrName() []const u8 {
 
 const Located = struct { dll: []const u8, repo_root: []const u8 };
 
-fn findAssembly(io: Io, alloc: Allocator) !Located {
-    var buf: [4096]u8 = undefined;
-    const n = try std.process.currentPath(io, &buf);
-    var dir: []const u8 = buf[0..n];
+fn absoluteOverride(alloc: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+    if (builtin.os.tag == .windows) return Path.resolve(alloc, &.{ cwd, path });
+    // Unix 的 .. 必须在文件系统解析完前面的符号链接后处理。
+    if (Path.isAbsolute(path)) return path;
+    return Path.join(alloc, &.{ cwd, path });
+}
+
+fn findAssembly(io: Io, alloc: Allocator, cwd: []const u8, override: ?[]const u8) !Located {
+    if (override) |path| return .{ .dll = try absoluteOverride(alloc, cwd, path), .repo_root = cwd };
+    var dir = cwd;
     var depth: usize = 0;
     while (depth < 6) : (depth += 1) {
-        const cand = try std.fmt.allocPrint(
-            alloc,
-            "{s}/shared/dotnet/bin/Release/net10.0/GameScripts.dll",
-            .{dir},
-        );
+        const cand = try Path.join(alloc, &.{ dir, "shared", "dotnet", "bin", "Release", "net10.0", "GameScripts.dll" });
         if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
             // dir 是仓库根，bench.json 的输出位置靠它定位，跟 Rust 的
             // CARGO_MANIFEST_DIR 对齐，这样从任何目录运行结果都落在 zig/ 下。
-            // 注意 dir 指向函数栈上的 buf，必须 dupe 出去。
-            return .{ .dll = cand, .repo_root = try alloc.dupe(u8, dir) };
+            return .{ .dll = cand, .repo_root = dir };
         } else |_| {
-            dir = std.fs.path.dirname(dir) orelse return error.AssemblyNotFound;
+            dir = Path.dirname(dir) orelse return error.AssemblyNotFound;
         }
     }
     return error.AssemblyNotFound;
@@ -183,17 +207,49 @@ fn findAssembly(io: Io, alloc: Allocator) !Located {
 
 // ---------------------------------------------------------------- 装载
 
+const NativeLibrary = if (builtin.os.tag == .windows) WindowsLibrary else std.DynLib;
+
+const WindowsLibrary = struct {
+    handle: *anyopaque,
+
+    extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?*anyopaque, u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(*anyopaque, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn FreeLibrary(*anyopaque) callconv(.winapi) i32;
+
+    fn close(self: *WindowsLibrary) void {
+        _ = FreeLibrary(self.handle);
+    }
+
+    fn lookup(self: *WindowsLibrary, comptime T: type, name: [:0]const u8) ?T {
+        const symbol = GetProcAddress(self.handle, name.ptr) orelse return null;
+        return @ptrCast(@alignCast(symbol));
+    }
+};
+
+fn openLibrary(alloc: Allocator, path: []const u8) !NativeLibrary {
+    if (builtin.os.tag == .windows) {
+        const filename = try hostString(alloc, path);
+        const search_dll_load_dir = 0x00000100;
+        const search_default_dirs = 0x00001000;
+        const handle = WindowsLibrary.LoadLibraryExW(filename.ptr, null, search_dll_load_dir | search_default_dirs) orelse
+            return error.DynamicLibraryOpenFailed;
+        return .{ .handle = handle };
+    }
+    return std.DynLib.open(path);
+}
+
 const Host = struct {
-    lib: std.DynLib,
+    lib: NativeLibrary,
     load: LoadAsmGetFnPtr,
     assembly: []const u8,
     repo_root: []const u8,
     alloc: Allocator,
 
     fn function(self: *Host, type_name: []const u8, method: []const u8) !*align(@alignOf(TickFn)) anyopaque {
-        const asm_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{self.assembly}, 0);
-        const ty_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}, GameScripts", .{type_name}, 0);
-        const m_z = try std.fmt.allocPrintSentinel(self.alloc, "{s}", .{method}, 0);
+        const asm_z = try hostString(self.alloc, self.assembly);
+        const type_name_qualified = try std.fmt.allocPrint(self.alloc, "{s}, GameScripts", .{type_name});
+        const ty_z = try hostString(self.alloc, type_name_qualified);
+        const m_z = try hostString(self.alloc, method);
         var fp: ?*anyopaque = null;
         const rc = self.load(asm_z.ptr, ty_z.ptr, m_z.ptr, unmanaged_callers_only, null, &fp);
         if (rc != 0 or fp == null) {
@@ -230,15 +286,23 @@ fn startHost(
     const fxr = try newestHostfxr(io, alloc, root);
     wprint("  hostfxr : {s}\n", .{fxr});
 
-    var lib = try std.DynLib.open(fxr);
+    var lib = try openLibrary(alloc, fxr);
     errdefer lib.close();
     const init_fn = lib.lookup(InitForRuntimeConfig, "hostfxr_initialize_for_runtime_config") orelse
         return error.SymbolMissing;
     const get_delegate = lib.lookup(GetRuntimeDelegate, "hostfxr_get_runtime_delegate") orelse
         return error.SymbolMissing;
 
-    const located = try findAssembly(io, alloc);
-    const cfg = try std.fmt.allocPrintSentinel(alloc, "{s}", .{try dirOf(alloc, located.dll, "GameScripts.runtimeconfig.json")}, 0);
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd_len = try std.process.currentPath(io, &cwd_buf);
+    const cwd = try alloc.dupe(u8, cwd_buf[0..cwd_len]);
+    const located = try findAssembly(io, alloc, cwd, env.get("SCRIPTHOST_ASSEMBLY"));
+    const assembly_dir = Path.dirname(located.dll) orelse return error.AssemblyPathMissingDirectory;
+    const config_path = if (env.get("SCRIPTHOST_RUNTIMECONFIG")) |path|
+        try absoluteOverride(alloc, cwd, path)
+    else
+        try Path.join(alloc, &.{ assembly_dir, "GameScripts.runtimeconfig.json" });
+    const cfg = try hostString(alloc, config_path);
 
     var handle: ?*anyopaque = null;
     const rc = init_fn(cfg.ptr, null, &handle);
@@ -261,11 +325,6 @@ fn startHost(
         },
         .init_ms = msSince(t0),
     };
-}
-
-fn dirOf(alloc: Allocator, file: []const u8, name: []const u8) ![]const u8 {
-    const d = std.fs.path.dirname(file) orelse ".";
-    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ d, name });
 }
 
 // ---------------------------------------------------------------- 基准
@@ -402,7 +461,7 @@ fn tryNativeThrow(host: *Host, env: *std.process.Environ.Map) !void {
     const Callback = *const fn () callconv(.c) void;
     const ManagedProbe = *const fn (Callback) callconv(.c) i32;
     const NativeProbe = *const fn (ManagedProbe) callconv(.c) i32;
-    var library = try std.DynLib.open(path);
+    var library = try openLibrary(host.alloc, path);
     defer library.close();
     const probe = library.lookup(NativeProbe, "probe_native_throw") orelse return error.SymbolMissing;
     const managed: ManagedProbe = @ptrCast(try host.function("ScriptCore.Bootstrap", "TryNativeThrow"));
@@ -676,7 +735,7 @@ pub fn main(init: std.process.Init) !void {
     const out_path = if (init.environ_map.get("SCRIPTHOST_BENCH_OUT")) |p|
         p
     else
-        try std.fmt.allocPrint(arena, "{s}/zig/bench.json", .{host.repo_root});
+        try Path.join(arena, &.{ host.repo_root, "zig", "bench.json" });
     var out_file = try Io.Dir.createFileAbsolute(io, out_path, .{});
     defer out_file.close(io);
     try out_file.writeStreamingAll(io, json);
