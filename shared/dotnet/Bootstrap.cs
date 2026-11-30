@@ -14,6 +14,7 @@ namespace ScriptCore
     {
         public delegate* unmanaged<byte*, int, void> Log;
         public delegate* unmanaged<double> Elapsed;
+        // 负值表示注册失败，零允许宿主跳过不需要的入口。
         public delegate* unmanaged<int, void*, int> RegisterScript;
         public delegate* unmanaged<int, byte*, int, void> ReportError;
         public delegate* unmanaged<long, long> Touch;
@@ -72,20 +73,20 @@ namespace ScriptCore
                 Log($"types in script asm: {typeof(Bootstrap).Assembly.GetTypes().Length}");
 
                 // 1) 静态 UnmanagedCallersOnly：零查找、零分配，最接近 IL2CPP 生成物的形态
-                Api.RegisterScript(IdStatic, (void*)(delegate* unmanaged<int, float, void>)&StaticTick);
+                Register(IdStatic, &StaticTick);
 
                 // 2) 静态跳板 + 字典查实例：Unity 那类"生成桩函数"的手工版
                 Instances[IdTrampoline] = new Spinner();
-                Api.RegisterScript(IdTrampoline, (void*)(delegate* unmanaged<int, float, void>)&TrampolineTick);
+                Register(IdTrampoline, &TrampolineTick);
 
                 // 3) 反射 Invoke：对照组，看托管侧反射的真实代价
                 _reflectInstance = new Spinner();
                 _reflectTarget = typeof(Spinner).GetMethod(nameof(IScript.Tick));
-                Api.RegisterScript(IdReflect, (void*)(delegate* unmanaged<int, float, void>)&ReflectTick);
+                Register(IdReflect, &ReflectTick);
 
                 // 4) 会抛异常的脚本，外面包了 try/catch + 上报
                 Instances[IdThrow] = new Thrower();
-                Api.RegisterScript(IdThrow, (void*)(delegate* unmanaged<int, float, void>)&GuardedThrowTick);
+                Register(IdThrow, &GuardedThrowTick);
 
                 return 0;
             }
@@ -271,6 +272,13 @@ namespace ScriptCore
         }
 
         // ---- 内部 ----
+
+        static void Register(int id, delegate* unmanaged<int, float, void> entry)
+        {
+            int status = Api.RegisterScript(id, (void*)entry);
+            if (status < 0)
+                throw new InvalidOperationException($"宿主拒绝注册脚本 {id}，返回 {status}");
+        }
 
         static void Log(string s)
         {
