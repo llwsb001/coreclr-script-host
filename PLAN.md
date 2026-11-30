@@ -58,9 +58,13 @@
 - **M2 Zig 宿主**（PR）：`zig/` 实现全部指标，CI 绿
 - **M3 对比**（已完成）：`tools/compare.py` 输出两侧差异表，结论写回 README「对比结论」
 
-## 后续项
+## 补充实验
 
-- 跨语言对照：同一 HostApi 再实现一版 C++，验证「ABI 一致则成本一致」
+- C++ 宿主复用 HostApi，和 Rust、Zig 交错测量同一对托管入口。
+- Rust、Zig 的边界实验拆分空循环、原生间接调用和 CLR 转换，并提供 Linux 硬件计数与 x86-64 ENDBR64 对照。
+- 实例分派实验对比字典、生成的 switch 和每实例生成桩的耗时、JIT 指令体积。
+
+[复现命令与实测](docs/benchmark-experiments.md)
 
 ## 验收标准
 
