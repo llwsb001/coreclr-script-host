@@ -9,68 +9,16 @@
 
 use anyhow::{anyhow, bail, Result};
 use libloading::Library;
-use std::ffi::{c_int, c_void, OsStr};
+use script_host::{find_assembly, find_dotnet_root, find_runtimeconfig, Host, HostApi, ScriptFn};
+use std::ffi::{c_int, c_void};
 use std::io::Write;
-use std::mem::{offset_of, size_of};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
-
-// ---------------------------------------------------------------- FFI
-
-#[cfg(windows)]
-type HostChar = u16;
-#[cfg(not(windows))]
-type HostChar = std::ffi::c_char;
-
-#[cfg(windows)]
-fn host_string(input: &OsStr) -> Result<Vec<HostChar>> {
-    let mut units: Vec<_> = input.encode_wide().collect();
-    if units.contains(&0) {
-        bail!("hostfxr 字符串中有 NUL");
-    }
-    units.push(0);
-    Ok(units)
-}
-
-#[cfg(not(windows))]
-fn host_string(input: &OsStr) -> Result<std::ffi::CString> {
-    Ok(std::ffi::CString::new(input.as_encoded_bytes())?)
-}
-
-type InitForRuntimeConfig =
-    unsafe extern "C" fn(*const HostChar, *const c_void, *mut *mut c_void) -> c_int;
-type GetRuntimeDelegate = unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void) -> c_int;
-type LoadAsmGetFnPtr = unsafe extern "system" fn(
-    *const HostChar,
-    *const HostChar,
-    *const HostChar,
-    *const HostChar,
-    *mut c_void,
-    *mut *mut c_void,
-) -> c_int;
-type ScriptFn = unsafe extern "C" fn(c_int, f32);
-
-const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: c_int = 5;
-/// `UNMANAGEDCALLERSONLY_METHOD`：告诉 hostfxr 目标是 UnmanagedCallersOnly 方法
-const UNMANAGEDCALLERSONLY: *const HostChar = -1isize as *const HostChar;
-
-/// 传给托管侧的函数指针表；顺序必须与 `shared/dotnet/Bootstrap.cs` 中的
-/// `HostApi` 结构体逐字段一致。
-#[repr(C)]
-struct HostApi {
-    log: unsafe extern "C" fn(*const u8, c_int),
-    elapsed: unsafe extern "C" fn() -> f64,
-    register_script: unsafe extern "C" fn(c_int, *mut c_void) -> c_int,
-    report_error: unsafe extern "C" fn(c_int, *const u8, c_int),
-    touch: unsafe extern "C" fn(i64) -> i64,
-}
 
 static START: OnceLock<Instant> = OnceLock::new();
 static SCRIPTS: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
@@ -101,200 +49,6 @@ unsafe extern "C" fn host_report_error(id: c_int, msg: *const u8, len: c_int) {
 /// C# → 宿主方向的最小可测函数：只做一次加法，避免测到别的东西。
 unsafe extern "C" fn host_touch(v: i64) -> i64 {
     v.wrapping_add(1)
-}
-
-// ---------------------------------------------------------------- 宿主
-
-struct Host {
-    /// 必须保活：卸载动态库会让函数指针全部失效
-    _lib: Library,
-    _handle: *mut c_void,
-    load: LoadAsmGetFnPtr,
-    assembly: PathBuf,
-    type_prefix: String,
-}
-
-impl Host {
-    fn start(dotnet_root: &Path, assembly: &Path, runtimeconfig: &Path) -> Result<Self> {
-        let fxr = newest_hostfxr(dotnet_root)?;
-        println!("  hostfxr : {}", fxr.display());
-
-        let lib = unsafe { Library::new(&fxr) }
-            .map_err(|e| anyhow!("dlopen {} 失败: {e}", fxr.display()))?;
-        let init: InitForRuntimeConfig = unsafe {
-            *lib.get::<InitForRuntimeConfig>(b"hostfxr_initialize_for_runtime_config\0")?
-        };
-        let get_delegate: GetRuntimeDelegate =
-            unsafe { *lib.get::<GetRuntimeDelegate>(b"hostfxr_get_runtime_delegate\0")? };
-
-        let cfg = host_string(runtimeconfig.as_os_str())?;
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { init(cfg.as_ptr(), std::ptr::null(), &mut handle) };
-        if rc != 0 || handle.is_null() {
-            bail!("hostfxr_initialize_for_runtime_config 失败: 0x{rc:x}");
-        }
-
-        let mut load_ptr: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            get_delegate(
-                handle,
-                HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER,
-                &mut load_ptr,
-            )
-        };
-        if rc != 0 || load_ptr.is_null() {
-            bail!("hostfxr_get_runtime_delegate 失败: 0x{rc:x}");
-        }
-
-        Ok(Host {
-            _lib: lib,
-            _handle: handle,
-            // SAFETY: hostfxr 返回的委托类型与请求的 HDT 对应。
-            load: unsafe { std::mem::transmute::<*mut c_void, LoadAsmGetFnPtr>(load_ptr) },
-            assembly: assembly.to_path_buf(),
-            type_prefix: "ScriptCore.Bootstrap".to_string(),
-        })
-    }
-
-    fn function(&self, type_name: &str, method: &str) -> Result<*mut c_void> {
-        let asm = host_string(self.assembly.as_os_str())?;
-        let ty = host_string(OsStr::new(&format!("{type_name}, GameScripts")))?;
-        let m = host_string(OsStr::new(method))?;
-        let mut fp: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            (self.load)(
-                asm.as_ptr(),
-                ty.as_ptr(),
-                m.as_ptr(),
-                UNMANAGEDCALLERSONLY,
-                std::ptr::null_mut(),
-                &mut fp,
-            )
-        };
-        if rc != 0 || fp.is_null() {
-            bail!("取函数指针 {method} 失败: 0x{rc:x}");
-        }
-        Ok(fp)
-    }
-
-    fn bootstrap(&self, method: &str) -> Result<*mut c_void> {
-        self.function(&self.type_prefix, method)
-    }
-
-    fn check_abi_layout(&self) -> Result<()> {
-        let layout = [
-            size_of::<HostApi>(),
-            offset_of!(HostApi, log),
-            offset_of!(HostApi, elapsed),
-            offset_of!(HostApi, register_script),
-            offset_of!(HostApi, report_error),
-            offset_of!(HostApi, touch),
-        ];
-        // SAFETY: 指针来自同名 C ABI 的托管入口，layout 在调用期间有效。
-        let rc = unsafe {
-            let check: unsafe extern "C" fn(*const usize, c_int) -> c_int =
-                std::mem::transmute(self.bootstrap("CheckHostApiLayout")?);
-            check(layout.as_ptr(), layout.len() as c_int)
-        };
-        if rc != 0 {
-            bail!("Rust 与 C# 的 HostApi 布局不一致");
-        }
-        println!("Rust / C# HostApi 大小和字段偏移一致：{layout:?}");
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------- 路径
-
-fn newest_hostfxr(dotnet_root: &Path) -> Result<PathBuf> {
-    let dir = dotnet_root.join("host").join("fxr");
-    let mut versions: Vec<(Vec<u64>, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| anyhow!("读取 {} 失败: {e}", dir.display()))?
-    {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let parts: Vec<u64> = name.split('.').filter_map(|p| p.parse().ok()).collect();
-        if parts.len() >= 2 {
-            versions.push((parts, entry.path().join(libhostfxr_name())));
-        }
-    }
-    // 按数值而不是字典序排序，"10.0.15" 要排在 "8.0.34" 之后
-    versions.sort_by(|a, b| a.0.cmp(&b.0));
-    versions
-        .pop()
-        .map(|(_, p)| p)
-        .ok_or_else(|| anyhow!("{} 下没有 hostfxr", dir.display()))
-}
-
-fn libhostfxr_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "hostfxr.dll"
-    } else if cfg!(target_os = "macos") {
-        "libhostfxr.dylib"
-    } else {
-        "libhostfxr.so"
-    }
-}
-
-fn find_dotnet_root() -> Result<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("DOTNET_ROOT") {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".dotnet"));
-    }
-    #[cfg(windows)]
-    if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(program_files).join("dotnet"));
-    }
-    #[cfg(target_os = "macos")]
-    candidates.push(PathBuf::from("/usr/local/share/dotnet"));
-    candidates.push(PathBuf::from("/usr/share/dotnet"));
-    candidates.push(PathBuf::from("/usr/lib/dotnet"));
-    // 从 PATH 里的 dotnet 反推安装根目录
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let exe = dir.join(if cfg!(windows) {
-                "dotnet.exe"
-            } else {
-                "dotnet"
-            });
-            if exe.exists() {
-                let real = std::fs::canonicalize(&exe).unwrap_or(exe);
-                if let Some(parent) = real.parent() {
-                    candidates.push(parent.to_path_buf());
-                }
-            }
-        }
-    }
-    candidates
-        .into_iter()
-        .find(|p| p.join("host").join("fxr").is_dir())
-        .ok_or_else(|| {
-            anyhow!("找不到 .NET 安装（试过 DOTNET_ROOT / ~/.dotnet / /usr/share/dotnet）")
-        })
-}
-
-fn find_assembly() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("SCRIPTHOST_ASSEMBLY") {
-        return Ok(std::path::absolute(p)?);
-    }
-    let rel = Path::new("shared/dotnet/bin/Release/net10.0/GameScripts.dll");
-    let mut dir = std::env::current_dir()?;
-    for _ in 0..6 {
-        let candidate = dir.join(rel);
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    bail!("找不到 {rel:?}，请先在仓库根执行 `dotnet build -c Release shared/dotnet`")
 }
 
 // ---------------------------------------------------------------- 测量
@@ -520,17 +274,12 @@ fn main() -> Result<()> {
 
     let dotnet_root = find_dotnet_root()?;
     let assembly = find_assembly()?;
-    let runtimeconfig = match std::env::var_os("SCRIPTHOST_RUNTIMECONFIG") {
-        Some(path) => std::path::absolute(path)?,
-        None => assembly.with_file_name("GameScripts.runtimeconfig.json"),
-    };
-    if !runtimeconfig.exists() {
-        bail!("缺少 {}", runtimeconfig.display());
-    }
+    let runtimeconfig = find_runtimeconfig(&assembly)?;
 
     println!("\n=== 1. 启动 CoreCLR ===");
     let t = Instant::now();
-    let host = Host::start(&dotnet_root, &assembly, &runtimeconfig)?;
+    // SAFETY: 默认路径指向已安装的 .NET 和仓库程序集，覆盖路径也须由调用者信任。
+    let host = unsafe { Host::start(&dotnet_root, &assembly, &runtimeconfig)? };
     let runtime_init_ms = ms(t);
     match mode.as_deref() {
         Some("--check-abi") => return host.check_abi_layout(),

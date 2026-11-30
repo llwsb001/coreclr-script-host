@@ -29,6 +29,7 @@ namespace ScriptCore
     {
         float _x;
         public string Name => "Spinner";
+        public float Position => _x;
         public void Tick(float dt) => _x += dt;
     }
 

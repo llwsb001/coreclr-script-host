@@ -26,7 +26,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           cargo +stable fmt --manifest-path rust/Cargo.toml --check
-          cargo +stable clippy --manifest-path rust/Cargo.toml --locked -- -D warnings
+          cargo +stable clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Zig format
         run: |
@@ -76,6 +76,17 @@ jobs:
           ./rust/target/release/script-host --check-lifetimes | tee rust/lifetimes.log
           ./zig/zig-out/bin/script-host --check-lifetimes | tee zig/lifetimes.log
           python3 tools/check_exceptions.py | tee exceptions.log
+
+      - name: Run the JIT integration example and reload probe
+        run: |
+          ulimit -c 0
+          dotnet build -c Release rust/tests/fixtures/reload/plugin/ReloadFixture.csproj
+          cargo +stable test --release --locked --manifest-path rust/Cargo.toml --test host_lifecycle --test reload_private_dependency
+          cargo +stable run --release --locked --manifest-path rust/Cargo.toml --example minimal
+          cargo +stable run --release --locked --manifest-path rust/Cargo.toml --example reload-probe
+
+      - name: Run the NativeAOT shared library example
+        run: bash examples/native-aot/run.sh "$RUNNER_TEMP/native-aot"
 
       - name: Run host benchmarks
         run: |

@@ -215,7 +215,7 @@ public static class LifetimeChecks
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static long CreateHandle(GCHandleType kind) => GcHandles.Register(new byte[CollectiblePayload.Size], kind);
 
-    private static void Collect()
+    internal static void Collect()
     {
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
         GC.WaitForPendingFinalizers();
