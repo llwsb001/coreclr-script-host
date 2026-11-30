@@ -52,7 +52,16 @@ uv run tools/boundary.py --perf --rounds 5
 
 `perf stat` 只统计主线程的用户态 cycles、instructions 和 branch misses。每个样本分别运行完整和一半调用次数，用计数差除以调用次数差，抵消大部分进程启动和固定预热开销。脚本遇到缺失事件或计数器运行时间不足 90% 时会失败。 [perf stat 文档](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-stat.txt)
 
-x86-64 另外运行两条经过同一间接调用循环的原生入口，分别执行 `ret` 和 `endbr64; ret`。两者的差值估计额外指令的成本。启用 IBT 时，CPU 检查间接跳转目标的第一条指令，实际启用状态由目标系统决定。已在模拟的 Linux x86-64 环境验证入口可执行。开发机的 Linux 虚拟机未暴露硬件 PMU，物理 x86-64 的计数和 ENDBR64 耗时仍待实测。 [Linux CET 文档](https://www.kernel.org/doc/html/v6.10/arch/x86/shstk.html)
+x86-64 另外运行两条经过同一间接调用循环的原生入口，分别执行 `ret` 和 `endbr64; ret`。两者的差值估计额外指令的成本。启用 IBT 时，CPU 检查间接跳转目标的第一条指令，实际启用状态由目标系统决定。 [Linux CET 文档](https://www.kernel.org/doc/html/v6.10/arch/x86/shstk.html)
+
+GitHub Actions 的 Linux x86-64 runner 使用 AMD EPYC 7763，虚拟化平台报告为 Microsoft。每轮 500 万次，共 5 轮。两侧的间接调用约为 1.25 ns，CLR 转换约为 6.23 ns。 [Linux CI 日志](https://github.com/llwsb001/coreclr-script-host/actions/runs/46416780561/job/141841393851)
+
+| 宿主 | 空循环 ns/call | 原生间接调用增量 ns/call | CLR 转换增量 ns/call | ENDBR64 增量 ns/call |
+| --- | ---: | ---: | ---: | ---: |
+| Rust | 0.319 | 1.256 | 6.233 | −0.005 |
+| Zig | 0.316 | 1.250 | 6.231 | −0.001 |
+
+普通原生入口与 ENDBR64 入口的耗时区间重叠，这批样本未分辨出额外指令的开销。Linux CI 和开发机虚拟机均未暴露 CPU PMU。三个硬件计数仍需要在具备 PMU 的 x86-64 系统上采集。
 
 ## 实例分派
 
