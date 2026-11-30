@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DOTNET_NOLOGO: 1
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build C# script assembly
+        run: dotnet build -c Release shared/dotnet
+
+      - name: Rust host
+        if: hashFiles('rust/Cargo.toml') != ''
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --release --manifest-path rust/Cargo.toml
+          ./rust/target/release/script-host | tee rust/bench.log
+          test -f rust/bench.json
+
+      - name: Zig host
+        if: hashFiles('zig/build.zig') != ''
+        working-directory: zig
+        run: |
+          curl -sSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o /tmp/zig.tar.xz
+          tar -xJf /tmp/zig.tar.xz -C /tmp
+          export PATH=/tmp/zig-x86_64-linux-0.17.0:$PATH
+          zig version
+          zig build -Doptimize=ReleaseFast
+          ./zig-out/bin/script-host | tee bench.log
+          test -f bench.json
+
+      - name: Compare hosts
+        if: hashFiles('rust/bench.json') != '' && hashFiles('zig/bench.json') != ''
+        run: python3 tools/compare.py | tee compare.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-logs
+          path: |
+            rust/bench.log
+            rust/bench.json
+            zig/bench.log
+            zig/bench.json
+            compare.log
+          if-no-files-found: ignore
+          retention-days: 14

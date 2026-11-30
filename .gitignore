@@ -1,0 +1,8 @@
+target/
+zig-out/
+.zig-cache/
+bin/
+obj/
+bench.json
+bench.log
+*.tar.xz
