@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
@@ -61,6 +62,11 @@ namespace ScriptCore
                 Api = *api;
                 Log($"{RuntimeInformation.FrameworkDescription}");
                 Log($"os: {RuntimeInformation.OSDescription} | arch: {RuntimeInformation.ProcessArchitecture}");
+                if (Environment.GetEnvironmentVariable("SCRIPTHOST_REPORT_RUNTIME") == "1")
+                {
+                    string gc = GCSettings.IsServerGC ? "server" : "workstation";
+                    Log($"runtime gc={gc} gc_budget_bytes={GC.GetGCMemoryInfo().TotalAvailableMemoryBytes} processors={Environment.ProcessorCount}");
+                }
                 Log($"assemblies loaded: {AppDomain.CurrentDomain.GetAssemblies().Length}");
                 Log($"types in script asm: {typeof(Bootstrap).Assembly.GetTypes().Length}");
 

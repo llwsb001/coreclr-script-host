@@ -9,11 +9,13 @@
 
 use anyhow::{anyhow, bail, Result};
 use libloading::Library;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_int, c_void, OsStr};
 use std::io::Write;
 use std::mem::{offset_of, size_of};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -22,14 +24,34 @@ use std::time::Instant;
 
 // ---------------------------------------------------------------- FFI
 
+#[cfg(windows)]
+type HostChar = u16;
+#[cfg(not(windows))]
+type HostChar = std::ffi::c_char;
+
+#[cfg(windows)]
+fn host_string(input: &OsStr) -> Result<Vec<HostChar>> {
+    let mut units: Vec<_> = input.encode_wide().collect();
+    if units.contains(&0) {
+        bail!("hostfxr 字符串中有 NUL");
+    }
+    units.push(0);
+    Ok(units)
+}
+
+#[cfg(not(windows))]
+fn host_string(input: &OsStr) -> Result<std::ffi::CString> {
+    Ok(std::ffi::CString::new(input.as_encoded_bytes())?)
+}
+
 type InitForRuntimeConfig =
-    unsafe extern "C" fn(*const c_char, *const c_void, *mut *mut c_void) -> c_int;
+    unsafe extern "C" fn(*const HostChar, *const c_void, *mut *mut c_void) -> c_int;
 type GetRuntimeDelegate = unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void) -> c_int;
-type LoadAsmGetFnPtr = unsafe extern "C" fn(
-    *const c_char,
-    *const c_char,
-    *const c_char,
-    *const c_char,
+type LoadAsmGetFnPtr = unsafe extern "system" fn(
+    *const HostChar,
+    *const HostChar,
+    *const HostChar,
+    *const HostChar,
     *mut c_void,
     *mut *mut c_void,
 ) -> c_int;
@@ -37,7 +59,7 @@ type ScriptFn = unsafe extern "C" fn(c_int, f32);
 
 const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: c_int = 5;
 /// `UNMANAGEDCALLERSONLY_METHOD`：告诉 hostfxr 目标是 UnmanagedCallersOnly 方法
-const UNMANAGEDCALLERSONLY: *const c_char = -1isize as *const c_char;
+const UNMANAGEDCALLERSONLY: *const HostChar = -1isize as *const HostChar;
 
 /// 传给托管侧的函数指针表；顺序必须与 `shared/dotnet/Bootstrap.cs` 中的
 /// `HostApi` 结构体逐字段一致。
@@ -105,7 +127,7 @@ impl Host {
         let get_delegate: GetRuntimeDelegate =
             unsafe { *lib.get::<GetRuntimeDelegate>(b"hostfxr_get_runtime_delegate\0")? };
 
-        let cfg = CString::new(runtimeconfig.to_string_lossy().as_bytes())?;
+        let cfg = host_string(runtimeconfig.as_os_str())?;
         let mut handle: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { init(cfg.as_ptr(), std::ptr::null(), &mut handle) };
         if rc != 0 || handle.is_null() {
@@ -135,9 +157,9 @@ impl Host {
     }
 
     fn function(&self, type_name: &str, method: &str) -> Result<*mut c_void> {
-        let asm = CString::new(self.assembly.to_string_lossy().as_bytes())?;
-        let ty = CString::new(format!("{}, GameScripts", type_name))?;
-        let m = CString::new(method)?;
+        let asm = host_string(self.assembly.as_os_str())?;
+        let ty = host_string(OsStr::new(&format!("{type_name}, GameScripts")))?;
+        let m = host_string(OsStr::new(method))?;
         let mut fp: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             (self.load)(
@@ -225,6 +247,12 @@ fn find_dotnet_root() -> Result<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         candidates.push(PathBuf::from(home).join(".dotnet"));
     }
+    #[cfg(windows)]
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(program_files).join("dotnet"));
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/usr/local/share/dotnet"));
     candidates.push(PathBuf::from("/usr/share/dotnet"));
     candidates.push(PathBuf::from("/usr/lib/dotnet"));
     // 从 PATH 里的 dotnet 反推安装根目录
@@ -252,8 +280,8 @@ fn find_dotnet_root() -> Result<PathBuf> {
 }
 
 fn find_assembly() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("SCRIPTHOST_ASSEMBLY") {
-        return Ok(PathBuf::from(p));
+    if let Some(p) = std::env::var_os("SCRIPTHOST_ASSEMBLY") {
+        return Ok(std::path::absolute(p)?);
     }
     let rel = Path::new("shared/dotnet/bin/Release/net10.0/GameScripts.dll");
     let mut dir = std::env::current_dir()?;
@@ -492,7 +520,10 @@ fn main() -> Result<()> {
 
     let dotnet_root = find_dotnet_root()?;
     let assembly = find_assembly()?;
-    let runtimeconfig = assembly.with_file_name("GameScripts.runtimeconfig.json");
+    let runtimeconfig = match std::env::var_os("SCRIPTHOST_RUNTIMECONFIG") {
+        Some(path) => std::path::absolute(path)?,
+        None => assembly.with_file_name("GameScripts.runtimeconfig.json"),
+    };
     if !runtimeconfig.exists() {
         bail!("缺少 {}", runtimeconfig.display());
     }
