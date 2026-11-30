@@ -117,20 +117,28 @@ jobs:
 
       - name: Collect boundary hardware counters if the runner exposes a PMU
         run: |
-          if ! compgen -G '/sys/bus/event_source/devices/cpu*' > /dev/null; then
-            echo 'Linux runner 未暴露 CPU PMU' | tee boundary-perf.log
+          skip_pmu() {
+            printf '%s\n' "$1" | tee boundary-perf.log
             exit 0
+          }
+          if ! compgen -G '/sys/bus/event_source/devices/cpu*' > /dev/null; then
+            skip_pmu 'Linux runner 未暴露 CPU PMU'
           fi
           if ! perf version >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y linux-tools-generic
+            if ! sudo apt-get update || ! sudo apt-get install -y linux-tools-generic; then
+              skip_pmu 'Linux runner 无法安装 perf'
+            fi
             perf_bins=(/usr/lib/linux-tools-*/perf)
             export PATH="$(dirname "${perf_bins[0]}"):$PATH"
           fi
-          paranoid="$(sysctl -n kernel.perf_event_paranoid)"
+          if ! paranoid="$(sysctl -n kernel.perf_event_paranoid)"; then
+            skip_pmu 'Linux runner 无法读取 perf_event_paranoid'
+          fi
           if (( paranoid > 2 )); then
             # 在临时 runner 上开放进程级用户态计数，步骤结束后恢复。
-            sudo sysctl -w kernel.perf_event_paranoid=2
+            if ! sudo sysctl -w kernel.perf_event_paranoid=2; then
+              skip_pmu 'Linux runner 无法调整 perf_event_paranoid'
+            fi
             trap 'sudo sysctl -w kernel.perf_event_paranoid="$paranoid"' EXIT
           fi
           probe="$RUNNER_TEMP/boundary-perf-probe.log"
