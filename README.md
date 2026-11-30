@@ -44,6 +44,13 @@ python3 tools/compare.py
 
 需要 .NET 10 SDK。宿主会自动在 `$DOTNET_ROOT`、`~/.dotnet`、`/usr/share/dotnet` 中寻找 hostfxr。
 
+## 测量口径
+
+- 两个宿主各自写 `bench.json`（Rust 写 `rust/`，Zig 写 `zig/`，可用 `SCRIPTHOST_BENCH_OUT` 覆盖），字段与单位见 `PLAN.md` 指标矩阵。
+- **干净机器上第一个进程要付整份 CoreCLR 的页缓存冷启动**：实测同一台 runner 上第一个进程 `runtime_init_ms` 679 ms，第二个 21 ms。CI 因此让每个宿主先空跑一遍再取第二遍数字，本地对比也要先跑一遍热机。
+- 数字只在同机同日横向比才有意义，跨机、跨运行比会混进运行时版本与机器噪声。
+- 4 线程吞吐受同一 cache line 争用限制（`_sink` 是共享静态字段），不代表跨边界调用的吞吐上限。
+
 ## ABI 契约
 
 宿主 → C# 只有一次入口调用，之后所有交互都走函数指针：
