@@ -37,6 +37,9 @@ unsafe extern "C" fn host_elapsed() -> f64 {
 
 unsafe extern "C" fn host_register(id: c_int, fp: *mut c_void) -> c_int {
     let mut v = SCRIPTS.lock().unwrap();
+    if fp.is_null() || v.iter().any(|(registered, _)| *registered == id) {
+        return -1;
+    }
     v.push((id, fp as usize));
     println!("    [host] register id={} ptr=0x{:x}", id, fp as usize);
     v.len() as c_int
@@ -333,14 +336,14 @@ fn main() -> Result<()> {
     }
 
     let scripts = SCRIPTS.lock().unwrap().clone();
-    let find = |id: i32| -> usize {
+    let find = |id: i32| -> Result<usize> {
         scripts
             .iter()
             .find(|(sid, _)| *sid == id)
             .map(|(_, p)| *p)
-            .expect("脚本未注册")
+            .ok_or_else(|| anyhow!("脚本 {id} 未注册"))
     };
-    let (p_static, p_tramp, p_reflect, p_throw) = (find(1), find(2), find(3), find(4));
+    let (p_static, p_tramp, p_reflect, p_throw) = (find(1)?, find(2)?, find(3)?, find(4)?);
     if let Some(experiment) = boundary {
         return experiment.run_managed(&host, p_static);
     }

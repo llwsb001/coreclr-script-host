@@ -109,4 +109,6 @@ struct HostApi {
 
 C# 侧用 `[UnmanagedCallersOnly] static int Init(HostApi* api)` 接收，脚本用 `delegate* unmanaged` 调用回去；脚本向宿主注册 `[UnmanagedCallersOnly] static void Tick(int id, float dt)` 的函数指针。
 
-`HostApi` 一旦变更，两侧必须同步。CI 在运行基准前，用两个宿主的 `--check-abi` 命令分别与 C# 核对结构体大小和每个字段的偏移。
+`register_script` 返回正值表示接受入口，零表示忽略该入口，负值会使 `Init` 失败并停止注册。
+
+`HostApi` 的布局或签名变更需要同步到使用它的宿主。CI 在运行基准前，用两个宿主的 `--check-abi` 命令分别与 C# 核对结构体大小和每个字段的偏移。
