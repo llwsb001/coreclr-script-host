@@ -9,13 +9,20 @@
 """
 
 import json
+import os
 import statistics
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+try:
+    ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+except ValueError:
+    sys.exit(f"轮数要是个整数：{sys.argv[1]}")
+if ROUNDS < 1:
+    sys.exit("轮数至少 1")
 
 METRICS = [
     ("runtime_init_ms", "运行时初始化", "ms"),
@@ -30,15 +37,26 @@ METRICS = [
 
 
 def run(host: str) -> dict:
+    """跑一次宿主，返回它的 bench.json。
+
+    结果写到临时文件而不是 rust/zig 目录：ab.py 在 CI 里排在 compare.py 之后，
+    就地覆盖会让上传的 bench.json 与 compare.log 对不上号。
+    """
     if host == "rust":
         cmd, cwd = [str(ROOT / "rust/target/release/script-host")], ROOT
-        bench = ROOT / "rust/bench.json"
     else:
         cmd, cwd = [str(ROOT / "zig/zig-out/bin/script-host")], ROOT / "zig"
-        bench = ROOT / "zig/bench.json"
-    subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, check=True)
-    return json.loads(bench.read_text())
+    if not Path(cmd[0]).exists():
+        sys.exit(f"缺少 {cmd[0]}，先按 README「快速开始」编译")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "bench.json"
+        env = dict(os.environ, SCRIPTHOST_BENCH_OUT=str(out))
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+        if p.returncode != 0:
+            tail = "\n".join((p.stderr or p.stdout).strip().splitlines()[-20:])
+            sys.exit(f"{host} 退出码 {p.returncode}（可能是基准断言没过）：\n{tail}")
+        return json.loads(out.read_text())
 
 
 def main() -> None:
