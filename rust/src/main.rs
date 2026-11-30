@@ -300,6 +300,9 @@ fn main() -> Result<()> {
     let load_asm_ms = ms(t);
     println!("  runtime init                {:>9.2} ms", runtime_init_ms);
     println!("  load asm + Init             {:>9.2} ms (rc={rc})", load_asm_ms);
+    if rc != 0 {
+        bail!("托管侧 Init 返回 {rc}，脚本没装上");
+    }
 
     if failfast {
         println!("\n=== 危险实验：未捕获异常穿过托管/原生边界 ===");
@@ -330,6 +333,13 @@ fn main() -> Result<()> {
     call_fn(p_static, 1, 0.016);
     let first_call_ms = ms(t);
     println!("  第一次调用                  {:>9.3} ms", first_call_ms);
+    // 防回归：首次调用只是一次跨边界调用 + 一点点 JIT，不该比整段程序集装载还慢。
+    if first_call_ms > load_asm_ms {
+        bail!(
+            "first_call_ms ({first_call_ms:.3} ms) 比 load_asm_ms ({load_asm_ms:.2} ms) 还大，\
+             取样区间可能被别的阶段污染了"
+        );
+    }
 
     println!("\n=== 3. 宿主 → C#（含跨边界）===");
     const N: u64 = 2_000_000;
@@ -405,6 +415,8 @@ fn main() -> Result<()> {
     let heap_before = unsafe { heap() };
     let mut alc_load_ms = Vec::new();
     let mut alc_unload_ms = Vec::new();
+    let mut max_drift: i64 = 0;
+    let mut all_dead = true;
     for round in 0..5 {
         let t = Instant::now();
         let rc_load = unsafe {
@@ -421,21 +433,38 @@ fn main() -> Result<()> {
         let unload_ms = ms(t);
         unsafe { collect() };
         let still = unsafe { alive() };
+        let drift = unsafe { heap() } - heap_before;
+        max_drift = max_drift.max(drift);
+        if still != 0 {
+            all_dead = false;
+        }
         println!(
-            "  第 {} 轮：装载 {:>6.2} ms (rc={rc_load}) | 卸载 {:>6.2} ms (rc={rc_unload}) | 存活={still}",
+            "  第 {} 轮：装载 {:>6.2} ms (rc={rc_load}) | 卸载 {:>6.2} ms (rc={rc_unload}) | 存活={still} | 堆漂移={} KiB",
             round + 1,
             load_ms,
-            unload_ms
+            unload_ms,
+            drift / 1024
         );
+        if rc_load != 0 || rc_unload != 0 {
+            bail!("第 {} 轮 ALC 装载/卸载失败", round + 1);
+        }
         alc_load_ms.push(load_ms);
         alc_unload_ms.push(unload_ms);
     }
     let heap_after = unsafe { heap() };
     println!(
-        "  托管堆 {:.1} MB → {:.1} MB",
+        "  托管堆 {:.1} MB → {:.1} MB（5 轮最大漂移 {} KiB）",
         heap_before as f64 / 1048576.0,
-        heap_after as f64 / 1048576.0
+        heap_after as f64 / 1048576.0,
+        max_drift / 1024
     );
+    // PLAN 验收标准 5：卸载后弱引用必须为 dead，5 轮托管堆不增长。
+    if !all_dead {
+        bail!("ALC 卸载后弱引用仍存活：托管类型没被卸载干净");
+    }
+    if max_drift > 4 * 1024 * 1024 {
+        bail!("5 轮热重载后托管堆增长 {} KiB，超过 4 MiB 阈值", max_drift / 1024);
+    }
 
     println!("\n=== 8. 未捕获异常（子进程验证）===");
     let out = std::process::Command::new(std::env::current_exe()?)
@@ -446,6 +475,11 @@ fn main() -> Result<()> {
         out.status.code(),
         String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
     );
+    // PLAN 验收标准 4：未捕获异常必须让进程终止，不能静默吞掉。
+    // 只看打印不断言的话，RawThrow 被吞掉 CI 也是绿的。
+    if out.status.code() == Some(0) {
+        bail!("未捕获异常被吞掉：子进程正常退出（0），进程没有终止");
+    }
 
     println!("\n=== 汇总 ===");
     println!("  静态函数指针 {:>8.1} ns/call", static_ns);
