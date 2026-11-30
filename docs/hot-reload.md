@@ -31,3 +31,5 @@ cargo run --release --locked --manifest-path rust/Cargo.toml --example reload-pr
 | `Unload(generation)` | 已请求卸载返回 0，过期返回 −1，请求失败返回 −2 |
 
 宿主只保存世代号和常驻入口的指针。旧世代在重载成功时立即失效，ALC 可在 GC 确认无根引用后完成回收。Rust 包装使用 `Option` 表示过期调用，并保留其他错误。 [托管实现](../shared/dotnet/ReloadableScript.cs) · [Rust 包装](../rust/src/reload.rs) · [最小接入](../examples/minimal/README.md)
+
+部署带私有托管依赖的脚本时，将脚本 DLL、其 `.deps.json` 和依赖一起部署。每代脚本的加载上下文按该脚本的依赖清单解析程序集。

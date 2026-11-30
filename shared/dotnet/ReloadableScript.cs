@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
@@ -9,6 +10,13 @@ public static unsafe class ReloadableScript
 {
     private sealed record Slot(long Generation, AssemblyLoadContext Context, Action<float> Tick,
         Func<float> Position);
+
+    private sealed class ScriptLoadContext(string name, AssemblyDependencyResolver resolver)
+        : AssemblyLoadContext(name, isCollectible: true)
+    {
+        protected override Assembly Load(AssemblyName assemblyName) =>
+            resolver.ResolveAssemblyToPath(assemblyName) is { } path ? LoadFromAssemblyPath(path) : null;
+    }
 
     private static readonly object Gate = new();
     private static Slot _active;
@@ -42,7 +50,7 @@ public static unsafe class ReloadableScript
 
     private static Slot Load(string path, long generation)
     {
-        var context = new AssemblyLoadContext($"script-{generation}", isCollectible: true);
+        var context = new ScriptLoadContext($"script-{generation}", new AssemblyDependencyResolver(path));
         try
         {
             var type = context.LoadFromAssemblyPath(path).GetType(typeof(Spinner).FullName, throwOnError: true);

@@ -80,7 +80,8 @@ jobs:
       - name: Run the JIT integration example and reload probe
         run: |
           ulimit -c 0
-          cargo +stable test --release --locked --manifest-path rust/Cargo.toml --test host_lifecycle
+          dotnet build -c Release rust/tests/fixtures/reload/plugin/ReloadFixture.csproj
+          cargo +stable test --release --locked --manifest-path rust/Cargo.toml --test host_lifecycle --test reload_private_dependency
           cargo +stable run --release --locked --manifest-path rust/Cargo.toml --example minimal
           cargo +stable run --release --locked --manifest-path rust/Cargo.toml --example reload-probe
 
