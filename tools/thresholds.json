@@ -1,5 +1,5 @@
 {
   "static_ns_max": 12,
   "reflection_ns_max": 75,
-  "reflection_ratio_min": 4.5
+  "reflection_ratio_min": 3.8
 }

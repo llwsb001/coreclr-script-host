@@ -108,11 +108,6 @@ jobs:
           python3 tools/compare.py | tee compare.log
           python3 tools/ab.py | tee ab.log
 
-      - name: Performance regression gate
-        run: |
-          python3 tools/test_check_perf.py
-          python3 tools/check_perf.py
-
       - name: Measure boundary and C++ reference
         run: |
           bash cpp/build.sh "$RUNNER_TEMP/cpp-script-host"
@@ -150,6 +145,11 @@ jobs:
 
       - name: Measure instance dispatch
         run: python3 tools/dispatch.py --rounds 2 --repeats 2 | tee dispatch.log
+
+      - name: Performance regression gate
+        run: |
+          python3 tools/test_check_perf.py
+          python3 tools/check_perf.py
 
       - name: Verify runtimeconfig variants
         run: |

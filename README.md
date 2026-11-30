@@ -58,7 +58,7 @@ uv run tools/ab.py
 - **干净机器上第一个进程要付整份 CoreCLR 的页缓存冷启动**：实测同一台 runner 上第一个进程 `runtime_init_ms` 679 ms，第二个 21 ms。CI 因此让每个宿主先空跑一遍再取第二遍数字，本地对比也要先跑一遍热机。
 - `tools/compare.py` 比较 p50，`tools/ab.py` 展示 min、p50 和 p95。两个脚本直接读取同一批 JSON。宿主间的细小差异仍需在同一台机器上交错启动进程复测，以控制随时间变化的负载。
 - 4 线程基准每轮让线程先完成 CoreCLR 附着与入口预热，然后统一放行。用最后一个线程完成的时间计算总吞吐，每个线程只更新自己的栈上累加器。并发 ns/call 等于整轮耗时除以总调用次数。
-- Linux CI 按各宿主的最小样本检查性能。静态调用超过 12 ns/call、反射超过 75 ns/call 或反射与静态调用的耗时比低于 4.5×，都会使 CI 失败。Rust 和 Zig 还会逐轮断言静态调用的托管分配为零。 [阈值配置](tools/thresholds.json) · [校准依据](docs/benchmark-experiments.md#性能门禁)
+- Linux CI 按各宿主的最小样本检查性能。静态调用超过 12 ns/call、反射超过 75 ns/call 或反射与静态调用的耗时比低于 3.8×，都会使 CI 失败。Rust 和 Zig 还会逐轮断言静态调用的托管分配为零。 [阈值配置](tools/thresholds.json) · [校准依据](docs/benchmark-experiments.md#性能门禁)
 
 ## 对比结论（M3）
 

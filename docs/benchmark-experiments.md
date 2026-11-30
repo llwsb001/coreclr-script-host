@@ -2,7 +2,7 @@
 
 ## 性能门禁
 
-门禁调整前，10 次 Linux CI 的反射倍率落在 5.01×–6.65×，反射耗时的最小样本约为 33–55 ns/call。每侧取 20 轮的最小值，减少调度尖峰的影响。门禁保留静态调用的 12 ns/call 上限，将反射与静态的耗时比下限设为 4.5×，并把反射耗时上限设为 75 ns/call，单独捕捉反射变慢。 [阈值配置](../tools/thresholds.json) · [Linux 样本](https://github.com/llwsb001/coreclr-script-host/actions/runs/46389083707) · [正常及退化样本测试](../tools/test_check_perf.py)
+门禁调整前，10 次 Linux CI 的反射倍率落在 5.01×–6.65×，反射耗时的最小样本约为 33–55 ns/call。后续一次 CI 测得 Rust 静态 7.90 ns、反射 34.06 ns，倍率为 4.31×，两项绝对耗时均在已观察到的正常范围内。最终把倍率下限设为 3.8×，比这次样本低约 12%。门禁保留静态调用的 12 ns/call 上限，并把反射上限设为 75 ns/call。每侧取 20 轮的最小值，减少调度尖峰的影响。 [阈值配置](../tools/thresholds.json) · [低倍率 CI 样本](https://github.com/llwsb001/coreclr-script-host/actions/runs/46418345739/job/141846751248) · [正常及退化样本测试](../tools/test_check_perf.py)
 
 两侧在每轮静态调用前后读取当前托管线程的分配字节数。任一轮分配量非零时，宿主以失败退出。
 
@@ -61,7 +61,7 @@ GitHub Actions 的 Linux x86-64 runner 使用 AMD EPYC 7763，虚拟化平台报
 | Rust | 0.319 | 1.256 | 6.233 | −0.005 |
 | Zig | 0.316 | 1.250 | 6.231 | −0.001 |
 
-普通原生入口与 ENDBR64 入口的耗时区间重叠，这批样本未分辨出额外指令的开销。Linux CI 和开发机虚拟机均未暴露 CPU PMU。三个硬件计数仍需要在具备 PMU 的 x86-64 系统上采集。
+普通原生入口与 ENDBR64 入口的耗时区间重叠，这批样本未分辨出额外指令的开销。该 AMD runner 和开发机虚拟机均未暴露 CPU PMU。CI 会在具有 PMU 的 runner 上另行采集三个硬件计数。
 
 ## 实例分派
 

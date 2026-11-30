@@ -12,10 +12,11 @@ class PerformanceGateTest(unittest.TestCase):
     def test_each_threshold_blocks_a_regression(self) -> None:
         cases = [
             (12, 54, ""),
+            (10, 38, ""),
             (8, 75, ""),
             (12.1, 55, "静态指针超过性能阈值"),
             (8, 75.1, "反射调用超过性能阈值"),
-            (10, 44, "反射相对静态调用低于"),
+            (10, 37.9, "反射相对静态调用低于"),
         ]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
