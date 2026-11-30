@@ -31,8 +31,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           cargo build --release --manifest-path rust/Cargo.toml
+          # 先空跑一遍：干净 runner 上第一个进程要付整份 CoreCLR 的页缓存冷启动
+          # 与分层编译预热，实测能比第二个进程慢 30 倍。只保留第二遍的数字。
+          ./rust/target/release/script-host > /dev/null
           ./rust/target/release/script-host | tee rust/bench.log
           test -f rust/bench.json
+          grep -q "\.NET 10\." rust/bench.log || { echo "跑的不是 .NET 10，先查 runner 上 hostfxr 选了哪个版本"; exit 1; }
 
       - name: Zig host
         if: hashFiles('zig/build.zig') != ''
@@ -43,8 +47,10 @@ jobs:
           export PATH=/tmp/zig-x86_64-linux-0.17.0:$PATH
           zig version
           zig build -Doptimize=ReleaseFast
+          ./zig-out/bin/script-host > /dev/null
           ./zig-out/bin/script-host | tee bench.log
           test -f bench.json
+          grep -q "\.NET 10\." bench.log || { echo "跑的不是 .NET 10，先查 runner 上 hostfxr 选了哪个版本"; exit 1; }
 
       - name: Compare hosts
         if: hashFiles('rust/bench.json') != '' && hashFiles('zig/bench.json') != ''
