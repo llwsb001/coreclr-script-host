@@ -56,6 +56,11 @@ jobs:
         if: hashFiles('rust/bench.json') != '' && hashFiles('zig/bench.json') != ''
         run: python3 tools/compare.py | tee compare.log
 
+      # 单次快照会被机器漂移污染，交错采样才是可比的数字
+      - name: Interleaved comparison
+        if: hashFiles('rust/bench.json') != '' && hashFiles('zig/bench.json') != ''
+        run: python3 tools/ab.py 5 | tee ab.log
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -66,5 +71,6 @@ jobs:
             zig/bench.log
             zig/bench.json
             compare.log
+            ab.log
           if-no-files-found: ignore
           retention-days: 14

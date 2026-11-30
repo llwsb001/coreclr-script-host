@@ -521,7 +521,10 @@ fn main() -> Result<()> {
         alc_load_ms[0], alc_load_ms[1], alc_load_ms[2], alc_load_ms[3], alc_load_ms[4],
         alc_unload_ms[0], alc_unload_ms[1], alc_unload_ms[2], alc_unload_ms[3], alc_unload_ms[4]
     );
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench.json");
+    // 与 zig/ 对齐：默认写 rust/bench.json，可用 SCRIPTHOST_BENCH_OUT 覆盖
+    let out = std::env::var("SCRIPTHOST_BENCH_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("bench.json"));
     std::fs::write(&out, json)?;
     println!("\n  指标已写入 {}", out.display());
     Ok(())
