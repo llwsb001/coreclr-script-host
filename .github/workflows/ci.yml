@@ -70,6 +70,7 @@ jobs:
         run: |
           ./rust/target/release/script-host --check-abi
           ./zig/zig-out/bin/script-host --check-abi
+          ./zig/zig-out/bin/script-host --check-host-reuse
 
       - name: Check CoreCLR lifetimes and exceptions
         run: |
@@ -94,11 +95,15 @@ jobs:
           # 先空跑一遍，避免将 CoreCLR 的冷页缓存混入启动耗时。
           for host in rust zig; do
             case "$host" in
-              rust) bin=./rust/target/release/script-host ;;
-              zig) bin=./zig/zig-out/bin/script-host ;;
+              rust) bin=./target/release/script-host ;;
+              zig) bin=./zig-out/bin/script-host ;;
             esac
-            "$bin" > /dev/null
-            "$bin" | tee "$host/bench.log"
+            (
+              cd "$host"
+              export SCRIPTHOST_ASSEMBLY=../shared/dotnet/bin/Release/net10.0/GameScripts.dll
+              "$bin" > /dev/null
+              "$bin"
+            ) | tee "$host/bench.log"
             test -f "$host/bench.json"
             grep -q "\.NET 10\." "$host/bench.log" || { echo "$host 宿主跑的不是 .NET 10"; exit 1; }
           done
@@ -263,6 +268,7 @@ jobs:
           ulimit -c 0
           ./rust/target/release/script-host --check-abi
           ./zig/zig-out/bin/script-host --check-abi
+          ./zig/zig-out/bin/script-host --check-host-reuse
           ./rust/target/release/script-host | tee rust/bench.log
           ./zig/zig-out/bin/script-host | tee zig/bench.log
           grep -q '\.NET 10\.' rust/bench.log
@@ -306,11 +312,24 @@ jobs:
       - name: Verify hostfxr on a Unicode path
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $fixture = Join-Path $env:RUNNER_TEMP '运行时 fixture'
           New-Item -ItemType Directory -Path $fixture
           Copy-Item shared/dotnet/bin/Release/net10.0/* $fixture
           $env:SCRIPTHOST_ASSEMBLY = Join-Path $fixture 'GameScripts.dll'
           $env:SCRIPTHOST_RUNTIMECONFIG = Join-Path $fixture 'GameScripts.runtimeconfig.json'
           & ./rust/target/release/script-host.exe --check-abi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./zig/zig-out/bin/script-host.exe --check-abi
+          & ./zig/zig-out/bin/script-host.exe --check-host-reuse
+
+      - name: Check Windows lifetimes, managed errors, and reload
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($hostBinary in @("./rust/target/release/script-host.exe", "./zig/zig-out/bin/script-host.exe")) {
+            & $hostBinary --check-lifetimes
+            & $hostBinary --guarded-throw
+          }
+          dotnet build -c Release rust/tests/fixtures/reload/plugin/ReloadFixture.csproj
+          cargo +stable test --release --locked --manifest-path rust/Cargo.toml --test host_lifecycle --test reload_private_dependency
+          cargo +stable run --release --locked --manifest-path rust/Cargo.toml --example minimal
