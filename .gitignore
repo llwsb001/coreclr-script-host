@@ -4,5 +4,7 @@ zig-out/
 bin/
 obj/
 bench.json
-bench.log
+*.log
+__pycache__/
+*.pyc
 *.tar.xz
